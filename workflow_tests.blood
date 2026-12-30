@@ -1,0 +1,31 @@
+namespace blood_api
+
+test "workflow case 1" {
+    let encoded = process_json("{\"items\":[{\"status\":200,\"latency_ms\":7},{\"status\":503,\"latency_ms\":9}]}")?
+    let result = std.json.decode<Response>(encoded)?
+    assert result.ok == true
+    assert result.error == ""
+    assert result.success == 1
+    assert result.errors == 1
+    assert result.total_ms == 16
+}
+
+test "workflow case 2" {
+    let encoded = process_json("{\"items\":[{\"status\":700,\"latency_ms\":1}]}")?
+    let result = std.json.decode<Response>(encoded)?
+    assert result.ok == false
+    assert result.error == "invalid HTTP status"
+    assert result.success == 0
+    assert result.errors == 0
+    assert result.total_ms == 0
+}
+
+test "workflow case 3" {
+    let encoded = process_json("{\"items\":[]}")?
+    let result = std.json.decode<Response>(encoded)?
+    assert result.ok == true
+    assert result.error == ""
+    assert result.success == 0
+    assert result.errors == 0
+    assert result.total_ms == 0
+}

@@ -1,0 +1,52 @@
+[
+  {
+    "input": {
+      "items": [
+        {
+          "status": 200,
+          "latency_ms": 7
+        },
+        {
+          "status": 503,
+          "latency_ms": 9
+        }
+      ]
+    },
+    "expected": {
+      "ok": true,
+      "error": "",
+      "success": 1,
+      "errors": 1,
+      "total_ms": 16
+    }
+  },
+  {
+    "input": {
+      "items": [
+        {
+          "status": 700,
+          "latency_ms": 1
+        }
+      ]
+    },
+    "expected": {
+      "ok": false,
+      "error": "invalid HTTP status",
+      "success": 0,
+      "errors": 0,
+      "total_ms": 0
+    }
+  },
+  {
+    "input": {
+      "items": []
+    },
+    "expected": {
+      "ok": true,
+      "error": "",
+      "success": 0,
+      "errors": 0,
+      "total_ms": 0
+    }
+  }
+]
