@@ -1,5 +1,5 @@
 namespace blood_api
-@derive(std.Json)
+@derive(std.Json, Copy)
 pub struct Item {
     pub status: u64
     pub latency_ms: u64
