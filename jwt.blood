@@ -1,0 +1,392 @@
+namespace blood_api
+
+// HS256 compact JWS verifier built on this repo's own SHA-256/HMAC (`sha256.blood`).
+// Pure: the clock is an explicit `now_s` value, there are no effects and no I/O.
+
+pub enum JwtError {
+    Malformed,
+    BadBase64,
+    BadJson,
+    BadAlg,
+    BadSignature,
+    Expired,
+    NotYetValid,
+    BadIssuer,
+    BadAudience,
+}
+
+/// Stable machine-readable error code for API responses.
+pub fn JwtError.code(e: JwtError) -> str {
+    match e {
+        .Malformed => "jwt_malformed",
+        .BadBase64 => "jwt_bad_base64",
+        .BadJson => "jwt_bad_json",
+        .BadAlg => "jwt_bad_alg",
+        .BadSignature => "jwt_bad_signature",
+        .Expired => "jwt_expired",
+        .NotYetValid => "jwt_not_yet_valid",
+        .BadIssuer => "jwt_bad_issuer",
+        .BadAudience => "jwt_bad_audience",
+    }
+}
+
+pub struct Claims {
+    pub sub: str,
+    pub iss: str,
+    pub aud: str,
+    pub jti: str,
+    pub iat: Option<i64>,
+    pub nbf: Option<i64>,
+    pub exp: Option<i64>,
+}
+
+pub struct VerifyOptions {
+    pub secret: str,
+    pub now_s: i64,
+    pub leeway_s: i64,
+    pub require_exp: bool,
+    pub issuer: Option<str>,
+    pub audience: Option<str>,
+}
+
+pub fn VerifyOptions.new(secret: str, now_s: i64) -> VerifyOptions {
+    VerifyOptions {
+        secret: secret.clone(),
+        now_s,
+        leeway_s: 0i64,
+        require_exp: true,
+        issuer: .None,
+        audience: .None,
+    }
+}
+
+@derive(std.Json)
+priv struct RawHeader {
+    @std.Json(default: true) alg: str,
+    @std.Json(default: true) typ: Option<str>,
+}
+
+@derive(std.Json)
+priv struct RawClaims {
+    @std.Json(default: true) sub: Option<str>,
+    @std.Json(default: true) iss: Option<str>,
+    @std.Json(default: true) aud: Option<str>,
+    @std.Json(default: true) jti: Option<str>,
+    @std.Json(default: true) iat: Option<i64>,
+    @std.Json(default: true) nbf: Option<i64>,
+    @std.Json(default: true) exp: Option<i64>,
+}
+
+priv const B64_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+/// Decodes unpadded base64url. Rejects padding, `+`, `/`, whitespace, any other byte, and a
+/// length of 4k+1 (which cannot encode whole bytes).
+pub fn b64url_decode(text: str) -> Option<Vec<u8>> {
+    let raw: [u8] = text
+    let n: u64 = raw.len
+    if n % 4u64 == 1u64 { return .None }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n / 4u64 * 3u64 + 3u64)
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let rem: u64 = n - i
+        let c0: Option<u32> = b64_val(raw[i])
+        let .Some(v0) = c0 else { return .None }
+        if rem == 2u64 {
+            let .Some(v1) = b64_val(raw[i + 1]) else { return .None }
+            out.push(((v0 << 2) | (v1 >> 4)).to_u8())
+            break
+        }
+        if rem == 3u64 {
+            let .Some(v1) = b64_val(raw[i + 1]) else { return .None }
+            let .Some(v2) = b64_val(raw[i + 2]) else { return .None }
+            out.push(((v0 << 2) | (v1 >> 4)).to_u8())
+            out.push((((v1 & 0x0fu32) << 4) | (v2 >> 2)).to_u8())
+            break
+        }
+        let .Some(v1) = b64_val(raw[i + 1]) else { return .None }
+        let .Some(v2) = b64_val(raw[i + 2]) else { return .None }
+        let .Some(v3) = b64_val(raw[i + 3]) else { return .None }
+        out.push(((v0 << 2) | (v1 >> 4)).to_u8())
+        out.push((((v1 & 0x0fu32) << 4) | (v2 >> 2)).to_u8())
+        out.push((((v2 & 0x03u32) << 6) | v3).to_u8())
+        i = i + 4u64
+    }
+    .Some(out)
+}
+
+/// Unpadded base64url encoding of `bytes`.
+pub fn b64url_encode(bytes: [u8]) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(bytes.len * 4u64 / 3u64 + 4u64)
+    let i: u64 = 0
+    let n: u64 = bytes.len
+    loop {
+        if i >= n { break }
+        let rem: u64 = n - i
+        let x0: u32 = bytes[i].to_u32()
+        if rem == 1u64 {
+            b.push_str(b64_char(x0 >> 2))
+            b.push_str(b64_char((x0 & 0x03u32) << 4))
+            break
+        }
+        let x1: u32 = bytes[i + 1].to_u32()
+        if rem == 2u64 {
+            b.push_str(b64_char(x0 >> 2))
+            b.push_str(b64_char(((x0 & 0x03u32) << 4) | (x1 >> 4)))
+            b.push_str(b64_char((x1 & 0x0fu32) << 2))
+            break
+        }
+        let x2: u32 = bytes[i + 2].to_u32()
+        b.push_str(b64_char(x0 >> 2))
+        b.push_str(b64_char(((x0 & 0x03u32) << 4) | (x1 >> 4)))
+        b.push_str(b64_char(((x1 & 0x0fu32) << 2) | (x2 >> 6)))
+        b.push_str(b64_char(x2 & 0x3fu32))
+        i = i + 3u64
+    }
+    b.finish()
+}
+
+priv fn b64_val(c: u8) -> Option<u32> {
+    if c >= 'A' && c <= 'Z' { .Some((c - 'A').to_u32()) }
+    else if c >= 'a' && c <= 'z' { .Some((c - 'a').to_u32() + 26u32) }
+    else if c >= '0' && c <= '9' { .Some((c - '0').to_u32() + 52u32) }
+    else if c == '-' { .Some(62u32) }
+    else if c == '_' { .Some(63u32) }
+    else { .None }
+}
+
+priv fn b64_char(v: u32) -> str {
+    let raw: [u8] = B64_ALPHABET
+    let idx: u64 = (v & 0x3fu32).to_u64()
+    std.text.from_utf8_lossy([raw[idx]])
+}
+
+/// Constant-time byte-slice equality: always scans the full shorter length.
+pub fn ct_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    let diff: u8 = 0u8
+    for i in 0..a.len { diff = diff | (a[i] ^ b[i]) }
+    diff == 0u8
+}
+
+/// Finds the first `.` in `raw` at or after `from`, or `None`.
+priv fn find_dot(raw: [u8], from: u64) -> Option<u64> {
+    let i: u64 = from
+    loop {
+        if i >= raw.len { return .None }
+        if raw[i] == '.' { return .Some(i) }
+        i = i + 1u64
+    }
+}
+
+/// Signs `header_json` and `payload_json` as a compact HS256 JWS. Test/tooling helper.
+pub fn jwt_sign(secret: str, header_json: str, payload_json: str) -> str {
+    let h: str = b64url_encode(header_json)
+    let p: str = b64url_encode(payload_json)
+    let input: str = "${h}.${p}"
+    let sig: [u8; 32] = hmac_sha256(secret, input)
+    "${input}.${b64url_encode(sig)}"
+}
+
+/// Verifies a compact HS256 JWS against `opts.secret` and `opts.now_s`. Header must be
+/// `{"alg":"HS256"}` (an optional `typ` must be `JWT`); signature compare is constant-time;
+/// `exp`/`nbf`/`iat` (seconds since the Unix epoch) are checked against `opts.now_s` with
+/// `opts.leeway_s` slack; `iss`/`aud` are checked when the options name them.
+pub fn jwt_verify(token: str, opts: VerifyOptions) -> Result<Claims, JwtError> {
+    let raw: [u8] = token
+    let .Some(p1) = find_dot(raw, 0u64) else { return .Err(.Malformed) }
+    let .Some(p2) = find_dot(raw, p1 + 1u64) else { return .Err(.Malformed) }
+    if find_dot(raw, p2 + 1u64) is .Some(_) { return .Err(.Malformed) }
+    if p1 == 0u64 || p2 == p1 + 1u64 || p2 + 1u64 >= raw.len { return .Err(.Malformed) }
+    let .Some(hdr_bytes) = b64url_decode(std.text.from_utf8_lossy(raw[0..p1])) else { return .Err(.BadBase64) }
+    let .Some(pay_bytes) = b64url_decode(std.text.from_utf8_lossy(raw[p1 + 1u64..p2])) else { return .Err(.BadBase64) }
+    let .Some(sig_bytes) = b64url_decode(std.text.from_utf8_lossy(raw[p2 + 1u64..raw.len])) else { return .Err(.BadBase64) }
+    let header: RawHeader = std.json.decode<RawHeader>(std.text.from_utf8_lossy(hdr_bytes)) catch {
+        std.json.Bad { .. } => return .Err(.BadJson)
+    }
+    if header.alg != "HS256" { return .Err(.BadAlg) }
+    if header.typ is .Some(t) {
+        if t != "JWT" { return .Err(.Malformed) }
+    }
+    let signing_input: [u8] = raw[0..p2]
+    let expect: [u8; 32] = hmac_sha256(opts.secret, signing_input)
+    if sig_bytes.len() != 32u64 { return .Err(.BadSignature) }
+    if !ct_eq(sig_bytes.view_of(), expect) { return .Err(.BadSignature) }
+    let rc: RawClaims = std.json.decode<RawClaims>(std.text.from_utf8_lossy(pay_bytes)) catch {
+        std.json.Bad { .. } => return .Err(.BadJson)
+    }
+    let now: i64 = opts.now_s
+    let leeway: i64 = opts.leeway_s
+    if opts.require_exp && rc.exp is .None { return .Err(.Malformed) }
+    if rc.exp is .Some(exp) {
+        if now >= exp + leeway { return .Err(.Expired) }
+    }
+    if rc.nbf is .Some(nbf) {
+        if now + leeway < nbf { return .Err(.NotYetValid) }
+    }
+    if rc.iat is .Some(iat) {
+        if iat > now + leeway { return .Err(.NotYetValid) }
+    }
+    let iss: str = rc.iss ?? ""
+    let aud: str = rc.aud ?? ""
+    if opts.issuer is .Some(want_iss) {
+        if iss != want_iss { return .Err(.BadIssuer) }
+    }
+    if opts.audience is .Some(want_aud) {
+        if aud != want_aud { return .Err(.BadAudience) }
+    }
+    .Ok(Claims {
+        sub: rc.sub ?? "",
+        iss,
+        aud,
+        jti: rc.jti ?? "",
+        iat: rc.iat,
+        nbf: rc.nbf,
+        exp: rc.exp,
+    })
+}
+
+/// Simple JSON body for a validated token's claims, for `verify-jwt` output.
+pub fn claims_json(c: Claims) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(128u64)
+    b.push_str("{\"sub\":\"")
+    b.push_str(json_escape(c.sub))
+    b.push_str("\",\"iss\":\"")
+    b.push_str(json_escape(c.iss))
+    b.push_str("\",\"aud\":\"")
+    b.push_str(json_escape(c.aud))
+    b.push_str("\",\"jti\":\"")
+    b.push_str(json_escape(c.jti))
+    b.push_str("\",\"exp\":")
+    push_opt_i64(mut b, c.exp)
+    b.push_str(",\"nbf\":")
+    push_opt_i64(mut b, c.nbf)
+    b.push_str(",\"iat\":")
+    push_opt_i64(mut b, c.iat)
+    b.push_str("}")
+    b.finish()
+}
+
+priv fn push_opt_i64(mut b: std.text.Builder, v: Option<i64>) {
+    match v {
+        .Some(n) => {
+            b.push_i64(n)
+        }
+        .None => {
+            b.push_str("null")
+        }
+    }
+}
+
+/// Escapes the characters JSON requires inside a string literal.
+pub fn json_escape(s: str) -> str {
+    let raw: [u8] = s
+    let b: std.text.Builder = std.text.Builder.with_capacity(raw.len + 8u64)
+    for i in 0..raw.len {
+        let c: u8 = raw[i]
+        if c == '"' { b.push_str("\\\"") }
+        else if c == '\\' { b.push_str("\\\\") }
+        else if c == '\n' { b.push_str("\\n") }
+        else if c == '\r' { b.push_str("\\r") }
+        else if c == '\t' { b.push_str("\\t") }
+        else if c < 0x20u8 {
+            b.push_str("\\u00")
+            b.push_str(hex_encode([c]))
+        } else {
+            b.push_str(std.text.from_utf8_lossy([c]))
+        }
+    }
+    b.finish()
+}
+
+priv const TEST_SECRET: str = "test-secret"
+priv const TEST_NOW: i64 = 1700000100i64
+priv const TEST_HEADER: str = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}"
+priv const TEST_PAYLOAD: str = "{\"sub\":\"user-1\",\"iss\":\"bloodapi\",\"aud\":\"gateway\",\"iat\":1700000000,\"nbf\":1700000000,\"exp\":1700000600,\"jti\":\"t1\"}"
+
+test "jwt: valid token verifies and exposes claims" {
+    let token: str = jwt_sign(TEST_SECRET, TEST_HEADER, TEST_PAYLOAD)
+    let opts: VerifyOptions = VerifyOptions.new(TEST_SECRET, TEST_NOW)
+    let res: Result<Claims, JwtError> = jwt_verify(token, opts)
+    let c: Claims = match res { .Ok(v) => v, .Err(_) => Claims { sub: "", iss: "", aud: "", jti: "", iat: .None, nbf: .None, exp: .None } }
+    assert c.sub == "user-1"
+    assert c.iss == "bloodapi"
+    assert c.aud == "gateway"
+    assert c.jti == "t1"
+    assert c.exp == .Some(1700000600i64)
+}
+
+test "jwt: expired token is rejected at and after exp" {
+    let token: str = jwt_sign(TEST_SECRET, TEST_HEADER, TEST_PAYLOAD)
+    let at_exp: VerifyOptions = VerifyOptions.new(TEST_SECRET, 1700000600i64)
+    assert jwt_verify(token, at_exp) is .Err(.Expired)
+    let later: VerifyOptions = VerifyOptions.new(TEST_SECRET, 1700000601i64)
+    assert jwt_verify(token, later) is .Err(.Expired)
+    let leeway: VerifyOptions = VerifyOptions { secret: TEST_SECRET, now_s: 1700000600i64, leeway_s: 5i64, require_exp: true, issuer: .None, audience: .None }
+    assert match jwt_verify(token, leeway) { .Ok(_) => true, .Err(_) => false }
+}
+
+test "jwt: nbf and iat in the future are rejected" {
+    let not_yet: str = jwt_sign(TEST_SECRET, TEST_HEADER, "{\"sub\":\"a\",\"nbf\":1900000000,\"exp\":1900000600}")
+    let opts: VerifyOptions = VerifyOptions.new(TEST_SECRET, TEST_NOW)
+    assert jwt_verify(not_yet, opts) is .Err(.NotYetValid)
+    let future_iat: str = jwt_sign(TEST_SECRET, TEST_HEADER, "{\"sub\":\"a\",\"iat\":1900000000,\"exp\":1900000600}")
+    assert jwt_verify(future_iat, opts) is .Err(.NotYetValid)
+}
+
+test "jwt: tampered payload and wrong secret fail the signature check" {
+    let token: str = jwt_sign(TEST_SECRET, TEST_HEADER, TEST_PAYLOAD)
+    let raw: [u8] = token
+    let .Some(p1) = find_dot(raw, 0u64) else { assert false; return }
+    let .Some(p2) = find_dot(raw, p1 + 1u64) else { assert false; return }
+    let forged_payload: str = b64url_encode("{\"sub\":\"admin\",\"iss\":\"bloodapi\",\"aud\":\"gateway\",\"exp\":1700000600}")
+    let forged: str = "${std.text.from_utf8_lossy(raw[0..p1])}.${forged_payload}.${std.text.from_utf8_lossy(raw[p2 + 1u64..raw.len])}"
+    let opts: VerifyOptions = VerifyOptions.new(TEST_SECRET, TEST_NOW)
+    assert jwt_verify(forged, opts) is .Err(.BadSignature)
+    let wrong: VerifyOptions = VerifyOptions.new("other-secret", TEST_NOW)
+    assert jwt_verify(token, wrong) is .Err(.BadSignature)
+}
+
+test "jwt: alg none and malformed tokens are rejected" {
+    let none_tok: str = jwt_sign("", "{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"sub\":\"a\",\"exp\":1700000600}")
+    let opts: VerifyOptions = VerifyOptions.new(TEST_SECRET, TEST_NOW)
+    assert jwt_verify(none_tok, opts) is .Err(.BadAlg)
+    assert jwt_verify("not-a-jwt", opts) is .Err(.Malformed)
+    assert jwt_verify("a.b.c.d", opts) is .Err(.Malformed)
+    assert jwt_verify("", opts) is .Err(.Malformed)
+    assert jwt_verify("a.b", opts) is .Err(.Malformed)
+}
+
+test "jwt: bad base64 and bad json are typed errors" {
+    let opts: VerifyOptions = VerifyOptions.new(TEST_SECRET, TEST_NOW)
+    let bad_b64: str = "!!!.${b64url_encode("{\"exp\":1}")}.AAAA"
+    assert jwt_verify(bad_b64, opts) is .Err(.BadBase64)
+    let bad_json: str = jwt_sign(TEST_SECRET, TEST_HEADER, "not json")
+    assert jwt_verify(bad_json, opts) is .Err(.BadJson)
+}
+
+test "jwt: issuer and audience are enforced when configured" {
+    let token: str = jwt_sign(TEST_SECRET, TEST_HEADER, TEST_PAYLOAD)
+    let ok: VerifyOptions = VerifyOptions { secret: TEST_SECRET, now_s: TEST_NOW, leeway_s: 0i64, require_exp: true, issuer: .Some("bloodapi"), audience: .Some("gateway") }
+    assert match jwt_verify(token, ok) { .Ok(_) => true, .Err(_) => false }
+    let bad_iss: VerifyOptions = VerifyOptions { secret: TEST_SECRET, now_s: TEST_NOW, leeway_s: 0i64, require_exp: true, issuer: .Some("someone-else"), audience: .None }
+    assert jwt_verify(token, bad_iss) is .Err(.BadIssuer)
+    let bad_aud: VerifyOptions = VerifyOptions { secret: TEST_SECRET, now_s: TEST_NOW, leeway_s: 0i64, require_exp: true, issuer: .None, audience: .Some("other-api") }
+    assert jwt_verify(token, bad_aud) is .Err(.BadAudience)
+}
+
+test "base64url: round trips and rejects padding or bad alphabet" {
+    let enc_empty: str = b64url_encode(b"")
+    assert enc_empty == ""
+    let bytes: Vec<u8> = [0u8, 1u8, 2u8, 250u8, 251u8, 252u8, 253u8, 254u8, 255u8]
+    let enc: str = b64url_encode(bytes.view_of())
+    let dec: Vec<u8> = b64url_decode(enc) ?? Vec.new<u8>()
+    assert dec.len() == bytes.len()
+    for i in 0..bytes.len() { assert dec[i] == bytes[i] }
+    assert b64url_decode("AA==") is .None
+    assert b64url_decode("A+B/") is .None
+    assert b64url_decode("a") is .None
+    assert ct_eq(b"abc", b"abc") == true
+    assert ct_eq(b"abc", b"abd") == false
+    assert ct_eq(b"abc", b"ab") == false
+}
