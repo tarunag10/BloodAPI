@@ -1,0 +1,249 @@
+namespace blood_api
+
+// FIPS 180-4 SHA-256 and RFC 2104 HMAC-SHA256 implemented from scratch in pure Blood.
+// `std.crypto` is unaudited, so the gateway's JWT verifier uses only this module. No effects,
+// no allocations beyond the input concatenation in `hmac_sha256`.
+
+priv const SHA256_IV: [u32; 8] = [
+    0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+    0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
+]
+
+/// First 32 bits of the fractional parts of the cube roots of the first 64 primes.
+priv const SHA256_K: [u32; 64] = [
+    0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+    0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+    0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+    0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+    0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+    0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+    0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+    0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+    0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+    0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+    0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+    0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+    0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+    0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+    0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+    0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+]
+
+priv fn rotr(x: u32, n: u32) -> u32 {
+    std.u32.rotate_right(x, n)
+}
+
+/// One SHA-256 compression round over a 64-byte block, updating the 8-word state in place.
+priv fn compress(mut st: [u32; 8], block: [u8]) requires block.len == 64 {
+    let w: [u32; 64] = [0u32; 64]
+    for i in 0..16 {
+        let j: u64 = i * 4
+        w[i] = (block[j].to_u32() << 24) | (block[j + 1].to_u32() << 16)
+            | (block[j + 2].to_u32() << 8) | block[j + 3].to_u32()
+    }
+    for i in 16..64 {
+        let x: u32 = w[i - 15]
+        let y: u32 = w[i - 2]
+        let s0: u32 = rotr(x, 7u32) ^ rotr(x, 18u32) ^ (x >> 3)
+        let s1: u32 = rotr(y, 17u32) ^ rotr(y, 19u32) ^ (y >> 10)
+        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1)
+    }
+    let a: u32 = st[0]
+    let b: u32 = st[1]
+    let c: u32 = st[2]
+    let d: u32 = st[3]
+    let e: u32 = st[4]
+    let f: u32 = st[5]
+    let g: u32 = st[6]
+    let h: u32 = st[7]
+    for i in 0..64 {
+        let s1: u32 = rotr(e, 6u32) ^ rotr(e, 11u32) ^ rotr(e, 25u32)
+        let ch: u32 = (e & f) ^ ((e ^ 0xffffffffu32) & g)
+        let t1: u32 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i])
+        let s0: u32 = rotr(a, 2u32) ^ rotr(a, 13u32) ^ rotr(a, 22u32)
+        let maj: u32 = (a & b) ^ (a & c) ^ (b & c)
+        let t2: u32 = s0.wrapping_add(maj)
+        h = g
+        g = f
+        f = e
+        e = d.wrapping_add(t1)
+        d = c
+        c = b
+        b = a
+        a = t1.wrapping_add(t2)
+    }
+    st[0] = st[0].wrapping_add(a)
+    st[1] = st[1].wrapping_add(b)
+    st[2] = st[2].wrapping_add(c)
+    st[3] = st[3].wrapping_add(d)
+    st[4] = st[4].wrapping_add(e)
+    st[5] = st[5].wrapping_add(f)
+    st[6] = st[6].wrapping_add(g)
+    st[7] = st[7].wrapping_add(h)
+}
+
+/// SHA-256 of `data` as 32 raw bytes.
+@overflow(wrap)
+pub fn sha256(data: [u8]) -> [u8; 32] {
+    let st: [u32; 8] = SHA256_IV
+    let n: u64 = data.len
+    let full: u64 = n & ~63u64
+    let at: u64 = 0
+    loop {
+        if at >= full { break }
+        compress(mut st, data[at..at + 64])
+        at = at + 64
+    }
+    let blk: [u8; 64] = [0u8; 64]
+    let rem: u64 = n - full
+    for i in 0..rem { blk[i] = data[full + i] }
+    blk[rem] = 0x80u8
+    if rem >= 56 {
+        compress(mut st, blk)
+        for i in 0..64 { blk[i] = 0u8 }
+    }
+    let bits: u64 = n.wrapping_mul(8)
+    for i in 0..8 {
+        blk[56 + i] = ((bits >> ((7 - i) * 8)) & 0xffu64).to_u8()
+    }
+    compress(mut st, blk)
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..8 {
+        let v: u32 = st[i]
+        out[i * 4] = ((v >> 24) & 0xffu32).to_u8()
+        out[i * 4 + 1] = ((v >> 16) & 0xffu32).to_u8()
+        out[i * 4 + 2] = ((v >> 8) & 0xffu32).to_u8()
+        out[i * 4 + 3] = (v & 0xffu32).to_u8()
+    }
+    out
+}
+
+/// HMAC-SHA256 (RFC 2104) of `msg` under `key`.
+pub fn hmac_sha256(key: [u8], msg: [u8]) -> [u8; 32] {
+    let k: [u8; 64] = [0u8; 64]
+    if key.len > 64 {
+        let kh: [u8; 32] = sha256(key)
+        for i in 0..32 { k[i] = kh[i] }
+    } else {
+        for i in 0..key.len { k[i] = key[i] }
+    }
+    let inner: [u8; 64] = [0u8; 64]
+    let outer: [u8; 64] = [0u8; 64]
+    for i in 0..64 {
+        inner[i] = k[i] ^ 0x36u8
+        outer[i] = k[i] ^ 0x5cu8
+    }
+    let buf: Vec<u8> = Vec.with_capacity<u8>(64u64 + msg.len)
+    for i in 0..64 { buf.push(inner[i]) }
+    for i in 0..msg.len { buf.push(msg[i]) }
+    let ih: [u8; 32] = sha256(buf.view_of())
+    let buf2: Vec<u8> = Vec.with_capacity<u8>(96u64)
+    for i in 0..64 { buf2.push(outer[i]) }
+    for i in 0..32 { buf2.push(ih[i]) }
+    sha256(buf2.view_of())
+}
+
+/// Lowercase hex encoding of `bytes`.
+pub fn hex_encode(bytes: [u8]) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(bytes.len * 2u64)
+    for i in 0..bytes.len {
+        let v: u8 = bytes[i]
+        b.push_str(hex_digit(v >> 4))
+        b.push_str(hex_digit(v & 0x0fu8))
+    }
+    b.finish()
+}
+
+priv fn hex_digit(n: u8) -> str {
+    let x: u64 = n.to_u64()
+    if x < 10u64 {
+        std.text.from_utf8_lossy([(48u64 + x).to_u8()])
+    } else {
+        std.text.from_utf8_lossy([(97u64 + x - 10u64).to_u8()])
+    }
+}
+
+/// SHA-256 of `data` as lowercase hex.
+pub fn sha256_hex(data: [u8]) -> str {
+    let d: [u8; 32] = sha256(data)
+    hex_encode(d)
+}
+
+/// HMAC-SHA256 as lowercase hex.
+pub fn hmac_sha256_hex(key: [u8], msg: [u8]) -> str {
+    let d: [u8; 32] = hmac_sha256(key, msg)
+    hex_encode(d)
+}
+
+/// Parses lowercase or uppercase hex into bytes; `None` on odd length or a non-hex digit.
+pub fn hex_decode(text: str) -> Option<Vec<u8>> {
+    let raw: [u8] = text
+    let n: u64 = raw.len
+    if n % 2u64 != 0u64 { return .None }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n / 2u64)
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let hi: Option<u8> = hex_value(raw[i])
+        let lo: Option<u8> = hex_value(raw[i + 1])
+        match (hi, lo) {
+            (.Some(a), .Some(b)) => out.push((a << 4) | b),
+            _ => return .None,
+        }
+        i = i + 2u64
+    }
+    .Some(out)
+}
+
+priv fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - '0') }
+    else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10u8) }
+    else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10u8) }
+    else { .None }
+}
+
+test "sha256: empty and abc vectors" {
+    assert sha256_hex(b"") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "sha256: two-block message" {
+    let msg: str = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+    assert sha256_hex(msg) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+}
+
+test "sha256: 55, 56 and 64 byte boundary messages" {
+    let m55: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let m56: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let m64: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert m55.len() == 55u64
+    assert m56.len() == 56u64
+    assert m64.len() == 64u64
+    assert sha256_hex(m55) == "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
+    assert sha256_hex(m56) == "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
+    assert sha256_hex(m64) == "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+}
+
+test "hmac-sha256: RFC 4231 test cases" {
+    let k1: [u8; 20] = [0x0bu8; 20]
+    assert hmac_sha256_hex(k1, b"Hi There") == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    assert hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?") == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    let k2: [u8; 20] = [0xaau8; 20]
+    let d2: [u8; 50] = [0xddu8; 50]
+    assert hmac_sha256_hex(k2, d2) == "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+}
+
+test "hmac-sha256: key longer than the block size" {
+    let k: [u8; 131] = [0xaau8; 131]
+    assert hmac_sha256_hex(k, b"Test Using Larger Than Block-Size Key - Hash Key First") == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+}
+
+test "hex decode round trips and rejects bad input" {
+    let bytes: Vec<u8> = hex_decode("00ff10ab") ?? Vec.new<u8>()
+    assert bytes.len() == 4u64
+    assert bytes[0] == 0u8
+    assert bytes[1] == 255u8
+    assert bytes[3] == 171u8
+    assert hex_decode("abc") is .None
+    assert hex_decode("zz") is .None
+}
