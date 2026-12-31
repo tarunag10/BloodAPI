@@ -1,8 +1,255 @@
 namespace blood_api
 
-pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        std.sys.Stdio.write_out("bloodapi\n") ?? ()
-        0u8
+const DEFAULT_PORT: str = "8114"
+const DEFAULT_CONFIG: str = "gateway.json"
+const DEFAULT_SECRET: str = "dev-secret"
+
+priv fn usage() -> str {
+    "bloodapi - HTTP edge gateway (routing, JWT auth, rate limiting, caching, circuit breaking, metrics)\n\nusage: bloodapi <command> [args]\n\ncommands:\n  serve [--port 8114] [--config gateway.json]   run the gateway + admin API + dashboard\n  bench [n]                                     in-process pipeline benchmark (default 100000)\n  verify-jwt <token> --secret S [--iss I] [--aud A] [--leeway N]\n  token [--secret S] [--sub U] [--ttl SECS]     mint a test HS256 JWT for demos\n  help | --help\n"
+}
+
+priv fn flag_value(args: Vec<str>, flag: str, fallback: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1 < args.len() {
+            return args[i + 1].clone()
+        }
+    }
+    fallback.clone()
+}
+
+priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    std.num.parse_u64(s) catch { _ => fallback }
+}
+
+priv fn parse_i64_or(s: str, fallback: i64) -> i64 {
+    std.num.parse_i64(s) catch { _ => fallback }
+}
+
+priv fn read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn cmd_verify_jwt(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: bloodapi verify-jwt <token> --secret S [--iss I] [--aud A] [--leeway N]")
+        return 2u8
+    }
+    let token: str = args[1].clone()
+    let secret: str = flag_value(args.clone(), "--secret", "")
+    if secret.len() == 0 {
+        std.sys.Stdio.eprintln("bloodapi: verify-jwt needs --secret S")
+        return 2u8
+    }
+    let now_s: i64 = std.time.wall_ns() / 1_000_000_000i64
+    let iss_raw: str = flag_value(args.clone(), "--iss", "")
+    let aud_raw: str = flag_value(args.clone(), "--aud", "")
+    let leeway: i64 = parse_i64_or(flag_value(args.clone(), "--leeway", "0"), 0i64)
+    let opts: VerifyOptions = VerifyOptions {
+        secret,
+        now_s,
+        leeway_s: leeway,
+        require_exp: true,
+        issuer: if iss_raw.len() > 0 { .Some(iss_raw) } else { .None },
+        audience: if aud_raw.len() > 0 { .Some(aud_raw) } else { .None },
+    }
+    match jwt_verify(token, opts) {
+        .Ok(claims) => {
+            std.sys.Stdio.write_out("${claims_json(claims)}\n") ?? ()
+            0u8
+        }
+        .Err(err) => {
+            std.sys.Stdio.write_out("{\"ok\":false,\"error\":\"${err.code()}\"}\n") ?? ()
+            1u8
+        }
+    }
+}
+
+priv fn cmd_token(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let secret: str = flag_value(args.clone(), "--secret", DEFAULT_SECRET)
+    let sub: str = flag_value(args.clone(), "--sub", "demo-user")
+    let iss: str = flag_value(args.clone(), "--iss", "bloodapi")
+    let aud: str = flag_value(args.clone(), "--aud", "gateway")
+    let ttl: i64 = parse_i64_or(flag_value(args.clone(), "--ttl", "3600"), 3600i64)
+    let now_s: i64 = std.time.wall_ns() / 1_000_000_000i64
+    let exp: i64 = now_s + ttl
+    let payload: str = "{\"sub\":\"${json_escape(sub)}\",\"iss\":\"${json_escape(iss)}\",\"aud\":\"${json_escape(aud)}\",\"iat\":${now_s},\"exp\":${exp}}"
+    let tok: str = jwt_sign(secret, "{\"alg\":\"HS256\",\"typ\":\"JWT\"}", payload)
+    std.sys.Stdio.write_out("${tok}\n") ?? ()
+    0u8
+}
+
+// ---------------------------------------------------------------- bench
+
+@derive(std.Json)
+struct BenchOut {
+    n: u64,
+    keys: u64,
+    elapsed_ns: u64,
+    elapsed_ms: f64,
+    req_per_s: f64,
+    p50_us: u64,
+    p95_us: u64,
+    p99_us: u64,
+    cache_hits: u64,
+    cache_misses: u64,
+    cache_hit_ratio: f64,
+    requests: u64,
+}
+
+/// In-process benchmark: drives the real `GatewayState` pipeline (route match, HS256 JWT verify,
+/// token-bucket rate limit, LRU+TTL cache lookup, single-flight, breaker, metrics) over a
+/// synthetic route with a stub upstream outcome. No sockets, no HTTP framing.
+fn bench_cmd(n: u64) -> u8 needs { std.sys.Host } {
+    let secret: str = "bench-secret"
+    let cfg: GatewayConfig = GatewayConfig {
+        secret: secret.clone(),
+        routes: [
+            RouteConfig {
+                prefix: "/api/".clone(),
+                upstream: "http://bench.stub/api".clone(),
+                strip_prefix: true,
+                auth: true,
+                limit_rps: 1_000_000u64,
+                cache_ttl_ms: 60_000i64,
+                breaker: true,
+                failure_threshold: 1000u64,
+                cooldown_ms: 60_000u64,
+            },
+        ],
+    }
+    let token: str = jwt_sign(secret, "{\"alg\":\"HS256\",\"typ\":\"JWT\"}", "{\"sub\":\"bench\",\"iss\":\"bloodapi\",\"aud\":\"gateway\",\"exp\":4102444800}")
+    let t0: u64 = std.perf.now_ns()
+    let g: GatewayState = GatewayState.new(cfg, t0)
+    let keys: u64 = 64u64
+    let payload: str = "{\"ok\":true,\"items\":[1,2,3,4,5,6,7,8]}"
+    let upstream: UpstreamOutcome = UpstreamOutcome {
+        ok: true,
+        status: 200u16,
+        content_type: "application/json".clone(),
+        body: payload.clone(),
+    }
+    let now_s: i64 = 1_700_000_000i64
+    for i in 0..n {
+        let k: u64 = i % keys
+        let now: u64 = std.perf.now_ns()
+        let req: InReq = InReq {
+            method: "GET".clone(),
+            path: "/api/items/${k}",
+            query: "".clone(),
+            bearer: .Some(token.clone()),
+            client: "127.0.0.1".clone(),
+            content_type: "".clone(),
+            body: Vec.new<u8>(),
+            started_ns: now,
+        }
+        let step: Step = g.begin(req, now, now_s)
+        match step {
+            .Proxy(plan) => {
+                let done: u64 = std.perf.now_ns()
+                let _ = g.finish(plan, upstream.clone(), done)
+            }
+            .Reply(_) => ()
+            .Wait { cache_key, request_id, route } => {
+                let done: u64 = std.perf.now_ns()
+                let _ = g.poll_cache(cache_key, request_id, route, now, done)
+            }
+        }
+    }
+    let t1: u64 = std.perf.now_ns()
+    let elapsed: u64 = t1 - t0
+    let elapsed_s: f64 = elapsed.to_f64() / 1_000_000_000.0
+    let rps: f64 = if elapsed_s > 0.0 { n.to_f64() / elapsed_s } else { 0.0 }
+    let hits: u64 = g.cache_hits()
+    let misses: u64 = g.cache_misses()
+    let total_cache: u64 = hits + misses
+    let ratio: f64 = if total_cache > 0u64 { hits.to_f64() / total_cache.to_f64() } else { 0.0 }
+    let out: BenchOut = BenchOut {
+        n,
+        keys,
+        elapsed_ns: elapsed,
+        elapsed_ms: elapsed.to_f64() / 1_000_000.0,
+        req_per_s: rps,
+        p50_us: g.p50_ns() / 1000u64,
+        p95_us: g.p95_ns() / 1000u64,
+        p99_us: g.p99_ns() / 1000u64,
+        cache_hits: hits,
+        cache_misses: misses,
+        cache_hit_ratio: ratio,
+        requests: g.total_requests(),
+    }
+    std.sys.Stdio.write_out("${std.json.encode(out)}\n") ?? ()
+    0u8
+}
+
+// ---------------------------------------------------------------- serve
+
+priv fn serve(cfg: GatewayConfig, port: u16) -> u8 needs { std.sys.Host, http.Client } {
+    provide { Gateway(cfg.clone()) } {
+        std.sys.Stdio.eprintln("bloodapi: http://127.0.0.1:${port} (dashboard at /, stats at /api/stats)")
+        try {
+            http.serve(port)?
+            0u8
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("bloodapi: serve failed on port ${port}")
+                1u8
+            }
+        }
+    }
+}
+
+priv fn run() -> u8 needs { std.sys.Host, http.Client } {
+    let args: Vec<str> = std.os.args()
+    if args.len() == 0 { return 0u8 }
+    let cmd: str = args[0]
+    match cmd {
+        "help" | "--help" | "-h" => {
+            std.sys.Stdio.write_out(usage()) ?? ()
+            0u8
+        }
+        "token" => cmd_token(args.clone()),
+        "verify-jwt" => cmd_verify_jwt(args.clone()),
+        "bench" => {
+            let n: u64 = if args.len() >= 2 { parse_u64_or(args[1].clone(), 100_000u64) } else { 100_000u64 }
+            bench_cmd(if n == 0u64 { 1u64 } else { n })
+        }
+        "serve" => serve_cmd(args.clone()),
+        _ => {
+            std.sys.Stdio.eprintln(usage())
+            2u8
+        }
+    }
+}
+
+priv fn serve_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, http.Client } {
+    let port_s: str = flag_value(args.clone(), "--port", DEFAULT_PORT)
+            let port: u64 = parse_u64_or(port_s, 8114u64)
+    let cfg_path: str = flag_value(args.clone(), "--config", DEFAULT_CONFIG)
+    let text: str = match read_text(cfg_path.clone()) {
+        .Some(t) => t,
+        .None => {
+            std.sys.Stdio.eprintln("bloodapi: cannot read config ${cfg_path}")
+            return 1u8
+        }
+    }
+    let cfg: GatewayConfig = GatewayConfig.decode(text) catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("bloodapi: invalid gateway config ${cfg_path}")
+            return 1u8
+        }
+    }
+    serve(cfg, port.to_u16())
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let rcfg: http.ClientReactorConfig = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(rcfg) } {
+        run()
     }
 }

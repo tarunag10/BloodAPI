@@ -211,7 +211,11 @@ fn run_pipeline(gw: std.sync.Shared<std.sync.Mutex<GatewayState>>, req: http.Req
         .Proxy(p) => p,
         _ => return http.Response.error_json(500u16, "internal_error", "unexpected pipeline state"),
     }
-    let outcome: UpstreamOutcome = call_upstream(plan.clone())
+    let outcome: UpstreamOutcome = if plan.upstream == "local://echo" {
+        echo_outcome(plan.clone())
+    } else {
+        call_upstream(plan.clone())
+    }
     let done_ns: u64 = std.perf.now_ns()
     let out: OutResp = std.sync.Shared.with_mutex(gw, { mut g => g.finish(plan, outcome, done_ns) })
     http_response(out, done_ns - started_ns)
@@ -263,7 +267,10 @@ pub layer Gateway(move cfg: GatewayConfig): http.App needs { http.Client, std.sy
                 let target: str = request_target(req)
                 let path: str = split_target(target).0
                 if path == "/api/echo" {
-                    return echo_response(req, started)
+                    let configured: bool = std.sync.Shared.with_mutex(gw, { g => g.match_route(path.clone()) is .Some(_) })
+                    if !configured {
+                        return echo_response(req, started)
+                    }
                 }
                 run_pipeline(gw, req, started)
             }
@@ -294,6 +301,29 @@ fn echo_response(req: http.Request, started: u64) -> http.Response {
         .with_content_type("application/json")
         .with_header("X-Cache", "BYPASS")
         .with_header("X-Request-Id", "echo")
+}
+
+/// Synthetic upstream for the `local://echo` scheme: answers with the proxied method, path,
+/// query and body, so `gateway.json` can demo the whole pipeline (cache, rate limit, headers)
+/// in one process without an external upstream.
+fn echo_outcome(plan: ProxyPlan) -> UpstreamOutcome {
+    let body_text: str = std.text.from_utf8_lossy(plan.body.view_of())
+    let b: std.text.Builder = std.text.Builder.with_capacity(160u64 + body_text.len())
+    b.push_str("{\"ok\":true,\"method\":\"")
+    b.push_str(json_escape(plan.method))
+    b.push_str("\",\"path\":\"")
+    b.push_str(json_escape(plan.path))
+    b.push_str("\",\"query\":\"")
+    b.push_str(json_escape(plan.query))
+    b.push_str("\",\"echo\":\"")
+    b.push_str(json_escape(body_text))
+    b.push_str("\",\"upstream\":\"local://echo\"}")
+    UpstreamOutcome {
+        ok: true,
+        status: 200u16,
+        content_type: "application/json".clone(),
+        body: b.finish(),
+    }
 }
 
 priv fn method_name(m: http.Method) -> str {

@@ -494,6 +494,11 @@ pub fn GatewayState.total_requests(g: GatewayState) -> u64 {
     g.metrics.total()
 }
 
+pub fn GatewayState.p50_ns(g: GatewayState) -> u64 { g.metrics.p50_ns() }
+pub fn GatewayState.p95_ns(g: GatewayState) -> u64 { g.metrics.p95_ns() }
+pub fn GatewayState.p99_ns(g: GatewayState) -> u64 { g.metrics.p99_ns() }
+pub fn GatewayState.metrics_json(g: GatewayState, now_ns: u64) -> str { g.metrics.snapshot_json(now_ns) }
+
 /// Full admin snapshot: metrics + cache + per-route breaker + limiter top keys + flights.
 pub fn GatewayState.stats_json(g: GatewayState, now_ns: u64) -> str {
     let b: std.text.Builder = std.text.Builder.with_capacity(1024u64)
