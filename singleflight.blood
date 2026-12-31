@@ -1,0 +1,204 @@
+namespace blood_api
+
+// Request coalescing (single-flight): at most one leader runs the upstream work for a key at
+// a time; everyone else is a waiter that polls the response cache until the leader's result
+// lands. The table itself is a small pure state machine (leader election, waiter counting,
+// stale-leader expiry) so the gateway can hold it inside its state mutex and test it directly.
+
+pub enum Role {
+    Leader,
+    Waiter,
+}
+
+@derive(Copy)
+pub struct FlightCounts {
+    pub in_flight: u64,
+    pub leaders: u64,
+    pub joined: u64,
+    pub timeouts: u64,
+}
+
+pub struct FlightTable {
+    started: std.Map<str, u64>,
+    leaders: u64,
+    joined: u64,
+    timeouts: u64,
+}
+
+pub fn FlightTable.new() -> FlightTable {
+    FlightTable { started: std.Map.with_capacity<str, u64>(16u64), leaders: 0u64, joined: 0u64, timeouts: 0u64 }
+}
+
+/// Claims the right to run the upstream work for `key`. Returns `.Leader` when no flight is
+/// in progress (the caller must call `finish` when done) and `.Waiter` when another caller is
+/// already working on the same key.
+pub fn FlightTable.begin(mut t: FlightTable, key: str, now_ns: u64) -> Role {
+    match t.started.lookup_str(key) {
+        .Some(_) => {
+            t.joined = t.joined + 1u64
+            .Waiter
+        }
+        .None => {
+            t.started.insert_str_view(key, now_ns)
+            t.leaders = t.leaders + 1u64
+            .Leader
+        }
+    }
+}
+
+/// Releases `key`'s flight. Returns whether a flight was actually in progress.
+pub fn FlightTable.finish(mut t: FlightTable, key: str) -> bool {
+    match t.started.remove(key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Drops leaders older than `max_age_ns` (a crashed or slow leader must not wedge waiters).
+/// Returns how many flights were cancelled; each increments the `timeouts` counter.
+pub fn FlightTable.cancel_stale(mut t: FlightTable, now_ns: u64, max_age_ns: u64) -> u64 {
+    let doomed: Vec<str> = Vec.new<str>()
+    for i in 0..t.started.len() {
+        let k: str = t.started.keys_view()[i]
+        let since: u64 = t.started.values_view()[i]
+        if now_ns > since && now_ns - since > max_age_ns { doomed.push(k.clone()) }
+    }
+    for i in 0..doomed.len() {
+        let _ = t.started.remove(doomed[i])
+    }
+    t.timeouts = t.timeouts + doomed.len()
+    doomed.len()
+}
+
+pub fn FlightTable.in_flight(t: FlightTable) -> u64 {
+    t.started.len()
+}
+
+pub fn FlightTable.leaders(t: FlightTable) -> u64 {
+    t.leaders
+}
+
+pub fn FlightTable.joined(t: FlightTable) -> u64 {
+    t.joined
+}
+
+pub fn FlightTable.timeouts(t: FlightTable) -> u64 {
+    t.timeouts
+}
+
+pub fn FlightTable.counts(t: FlightTable) -> FlightCounts {
+    FlightCounts { in_flight: t.started.len(), leaders: t.leaders, joined: t.joined, timeouts: t.timeouts }
+}
+
+pub fn FlightTable.stats_json(t: FlightTable) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(120u64)
+    b.push_str("{\"in_flight\":")
+    b.push_u64(t.started.len())
+    b.push_str(",\"leaders\":")
+    b.push_u64(t.leaders)
+    b.push_str(",\"joined\":")
+    b.push_u64(t.joined)
+    b.push_str(",\"timeouts\":")
+    b.push_u64(t.timeouts)
+    b.push_str("}")
+    b.finish()
+}
+
+priv fn sleep_ns(ns: u64) {
+    let gate: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let _ = gate.wait_timeout(ns)
+    std.sync.WaitFlag.close(gate)
+}
+
+test "singleflight: first caller leads, the next one joins, finish releases" {
+    let t: FlightTable = FlightTable.new()
+    let now: u64 = 1_000_000_000u64
+    assert t.begin("GET /a", now) is .Leader
+    assert t.begin("GET /a", now + 1000u64) is .Waiter
+    assert t.begin("GET /b", now) is .Leader
+    assert t.in_flight() == 2u64
+    assert t.leaders() == 2u64
+    assert t.joined() == 1u64
+    assert t.finish("GET /a") == true
+    assert t.finish("GET /a") == false
+    assert t.begin("GET /a", now + 2000u64) is .Leader
+    assert t.leaders() == 3u64
+    let json: str = t.stats_json()
+    assert std.text.contains(json, "\"in_flight\":2")
+    assert std.text.contains(json, "\"joined\":1")
+}
+
+test "singleflight: stale leaders are cancelled" {
+    let t: FlightTable = FlightTable.new()
+    let t0: u64 = 10_000_000_000u64
+    let _ = t.begin("old", t0)
+    let _ = t.begin("fresh", t0 + 900_000_000u64)
+    let cancelled: u64 = t.cancel_stale(t0 + 1_000_000_000u64, 500_000_000u64)
+    assert cancelled == 1u64
+    assert t.timeouts() == 1u64
+    assert t.in_flight() == 1u64
+    assert t.begin("old", t0 + 1_000_000_000u64) is .Leader
+}
+
+test "singleflight: two tasks coalesce into one leader and waiters see its result" {
+    let table: std.sync.Shared<std.sync.Mutex<FlightTable>> = std.sync.Shared.new_mutex<FlightTable>(FlightTable.new())
+    let runs: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let result: std.sync.Shared<std.sync.Mutex<Option<str>>> = std.sync.Shared.new_mutex<Option<str>>(.None)
+    let leader_started: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let waiter_role: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let waiter_saw: std.sync.Shared<std.sync.Mutex<Option<str>>> = std.sync.Shared.new_mutex<Option<str>>(.None)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let a = fork {
+                let role: Role = std.sync.Shared.with_mutex(table, { mut t => t.begin("GET /k", 1u64) })
+                if role is .Leader {
+                    let n: u64 = std.sync.Shared.with_mutex(runs, { mut r => { r = r + 1u64; r } })
+                    let _ = std.sync.Shared.with_mutex(leader_started, { mut s => { s = n; s } })
+                    sleep_ns(60_000_000u64)
+                    let _ = std.sync.Shared.with_mutex(result, { mut c => { c = .Some("payload"); () } })
+                    let _ = std.sync.Shared.with_mutex(table, { mut t => t.finish("GET /k") })
+                }
+            }
+            let b = fork {
+                // Wait until the leader's flight is registered, then join it.
+                loop {
+                    let started: u64 = std.sync.Shared.with_mutex(leader_started, { s => s })
+                    if started > 0u64 { break }
+                    sleep_ns(1_000_000u64)
+                }
+                let role: Role = std.sync.Shared.with_mutex(table, { mut t => t.begin("GET /k", 2u64) })
+                if role is .Waiter {
+                    let _ = std.sync.Shared.with_mutex(waiter_role, { mut w => { w = 1u64; w } })
+                }
+                // Poll the shared result the way the gateway polls its response cache.
+                let got: Option<str> = .None
+                let tries: u64 = 0u64
+                loop {
+                    if tries >= 500u64 { break }
+                    let cur: Option<str> = std.sync.Shared.with_mutex(result, { mut c => c.clone() })
+                    if cur is .Some(v) {
+                        got = .Some(v)
+                        break
+                    }
+                    tries = tries + 1u64
+                    sleep_ns(1_000_000u64)
+                }
+                let _ = std.sync.Shared.with_mutex(waiter_saw, { mut w => { w = got.clone(); () } })
+            }
+            a.join_ok()
+            b.join_ok()
+        }
+    }
+    assert std.sync.Shared.with_mutex(runs, { r => r }) == 1u64
+    assert std.sync.Shared.with_mutex(waiter_role, { w => w }) == 1u64
+    let saw: Option<str> = std.sync.Shared.with_mutex(waiter_saw, { mut w => w.clone() })
+    match saw { .Some(v) => assert v == "payload", .None => assert false }
+    let joined: u64 = std.sync.Shared.with_mutex(table, { t => t.joined() })
+    assert joined == 1u64
+    std.sync.Shared.release_mutex(move table)
+    std.sync.Shared.release_mutex(move runs)
+    std.sync.Shared.release_mutex(move result)
+    std.sync.Shared.release_mutex(move leader_started)
+    std.sync.Shared.release_mutex(move waiter_role)
+    std.sync.Shared.release_mutex(move waiter_saw)
+}

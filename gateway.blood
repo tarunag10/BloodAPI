@@ -1,0 +1,768 @@
+namespace blood_api
+
+// The gateway pipeline: route match -> auth -> rate limit -> cache -> single-flight ->
+// circuit breaker -> (caller proxies) -> cache store -> metrics. Everything except the
+// upstream socket call lives here so the server layer and the in-process `bench` share
+// exactly one implementation.
+
+@derive(std.Json)
+pub struct RouteConfig {
+    pub prefix: str = "",
+    pub upstream: str = "",
+    pub strip_prefix: bool = false,
+    pub auth: bool = false,
+    pub limit_rps: u64 = 0u64,
+    pub cache_ttl_ms: i64 = 0i64,
+    pub breaker: bool = false,
+    pub failure_threshold: u64 = 5u64,
+    pub cooldown_ms: u64 = 5000u64,
+}
+
+@derive(std.Json)
+pub struct GatewayConfig {
+    pub secret: str = "",
+    pub issuer: Option<str> = Option<str>.None,
+    pub audience: Option<str> = Option<str>.None,
+    pub leeway_s: i64 = 0i64,
+    pub require_exp: bool = true,
+    pub cache_max_bytes: u64 = 8_388_608u64,
+    pub cache_max_entries: u64 = 4096u64,
+    pub limit_keys: u64 = 4096u64,
+    pub routes: Vec<RouteConfig> = [],
+}
+
+/// Decodes a `gateway.json`: either the object form (`{"secret": "...", "routes": [...]}`) or
+/// the bare route-table array the brief documents (`[{"prefix": "/api/", ...}]`).
+pub fn GatewayConfig.decode(text: str) -> GatewayConfig fails { std.json.Bad } {
+    let trimmed: str = std.text.trim_start(text)
+    if trimmed.starts_with("[") {
+        let routes: Vec<RouteConfig> = std.json.decode<Vec<RouteConfig>>(text)?
+        GatewayConfig { routes }
+    } else {
+        std.json.decode<GatewayConfig>(text)?
+    }
+}
+
+/// One inbound request as the pipeline sees it (already parsed off the HTTP wire).
+pub struct InReq {
+    pub method: str,
+    pub path: str,
+    pub query: str,
+    pub bearer: Option<str>,
+    pub client: str,
+    pub content_type: str,
+    pub body: Vec<u8>,
+    pub started_ns: u64,
+}
+
+/// A final response produced by the pipeline (or after one upstream call).
+pub struct OutResp {
+    pub status: u16,
+    pub content_type: str,
+    pub body: str,
+    pub cache: str,
+    pub request_id: str,
+    pub route: str,
+    pub limit_remaining: Option<u64>,
+    pub limit: Option<u64>,
+    pub retry_after_ms: Option<u64>,
+}
+
+/// What the caller must do next.
+pub enum Step {
+    /// Answer immediately.
+    Reply(OutResp),
+    /// Wait for another request's flight on `cache_key` to finish, then re-check the cache.
+    Wait { cache_key: str, request_id: str, route: str },
+    /// Call the upstream described by this plan, then hand the result to `finish`.
+    Proxy(ProxyPlan),
+}
+
+/// Everything needed to call the upstream and to finish the request afterwards.
+pub struct ProxyPlan {
+    pub route_idx: u64,
+    pub route_prefix: str,
+    pub upstream: str,
+    pub method: str,
+    pub path: str,
+    pub query: str,
+    pub content_type: str,
+    pub body: Vec<u8>,
+    pub request_id: str,
+    pub started_ns: u64,
+    pub cache_key: str,
+    pub cache_ttl_ms: i64,
+    pub cacheable: bool,
+    pub probe: bool,
+    pub limit: Option<u64>,
+    pub limit_remaining: Option<u64>,
+}
+
+pub struct UpstreamOutcome {
+    pub ok: bool,
+    pub status: u16,
+    pub content_type: str,
+    pub body: str,
+}
+
+pub struct GatewayState {
+    pub cfg: GatewayConfig,
+    cache: ResponseCache,
+    flights: FlightTable,
+    metrics: Metrics,
+    breakers: Vec<CircuitBreaker>,
+    limiters: Vec<RateLimiter>,
+    burst: Vec<u64>,
+    start_ns: u64,
+    seq: u64,
+}
+
+pub fn GatewayState.new(move cfg: GatewayConfig, start_ns: u64) -> GatewayState {
+    let cache: ResponseCache = ResponseCache.new(cfg.cache_max_bytes, cfg.cache_max_entries, 0u64)
+    let breakers: Vec<CircuitBreaker> = Vec.new<CircuitBreaker>()
+    let limiters: Vec<RateLimiter> = Vec.new<RateLimiter>()
+    let burst: Vec<u64> = Vec.new<u64>()
+    for i in 0..cfg.routes.len() {
+        let r: RouteConfig = cfg.routes[i]
+        let cap: u64 = if r.limit_rps == 0u64 { 0u64 } else { r.limit_rps }
+        limiters.push(RateLimiter.new(if cap == 0u64 { 1u64 } else { cap }, if cap == 0u64 { 1u64 } else { cap }, cfg.limit_keys))
+        burst.push(cap)
+        breakers.push(CircuitBreaker.new(BreakerConfig.new(r.failure_threshold, r.cooldown_ms, 1u64)))
+    }
+    GatewayState {
+        cfg,
+        cache,
+        flights: FlightTable.new(),
+        metrics: Metrics.new(start_ns),
+        breakers,
+        limiters,
+        burst,
+        start_ns,
+        seq: 0u64,
+    }
+}
+
+fn json_err_body(code: str, message: str) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(96u64 + code.len() + message.len())
+    b.push_str("{\"error\":\"")
+    b.push_str(json_escape(code))
+    b.push_str("\",\"message\":\"")
+    b.push_str(json_escape(message))
+    b.push_str("\"}")
+    b.finish()
+}
+
+fn make_req_id(seq: u64) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(16u64)
+    b.push_str("req-")
+    b.push_u64(seq)
+    b.finish()
+}
+
+/// Longest configured prefix that matches `path`, or `None`.
+pub fn GatewayState.match_route(g: GatewayState, path: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_len: u64 = 0u64
+    for i in 0..g.cfg.routes.len() {
+        let p: str = g.cfg.routes[i].prefix
+        if p.len() == 0u64 { continue }
+        if path.starts_with(p) && p.len() > best_len {
+            best_len = p.len()
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// The upstream path for route `idx`: strips the prefix when configured and always yields a
+/// path starting with `/`.
+pub fn forward_path(r: RouteConfig, path: str) -> str {
+    let rest: str = if r.strip_prefix && path.starts_with(r.prefix) {
+        path[r.prefix.len()..path.len()].clone()
+    } else {
+        path.clone()
+    }
+    if rest.len() == 0u64 {
+        "/".clone()
+    } else if rest.starts_with("/") {
+        rest
+    } else {
+        "/${rest}"
+    }
+}
+
+/// Cache key: `METHOD path?query`.
+pub fn cache_key_for(method: str, path: str, query: str) -> str {
+    if query.len() == 0u64 {
+        "${method} ${path}"
+    } else {
+        "${method} ${path}?${query}"
+    }
+}
+
+pub fn GatewayState.cache_get_public(mut g: GatewayState, key: str, now_ns: u64) -> Option<CachedResponse> {
+    g.cache.get(key, now_ns)
+}
+
+fn reply_of(
+    mut g: GatewayState,
+    status: u16,
+    content_type: str,
+    body: str,
+    cache: str,
+    request_id: str,
+    route: str,
+    started_ns: u64,
+    now_ns: u64,
+) -> Step {
+    let n: u64 = body.len()
+    g.metrics.record(route.clone(), status, if now_ns > started_ns { now_ns - started_ns } else { 0u64 }, n)
+    .Reply(OutResp {
+        status,
+        content_type: content_type.clone(),
+        body: body.clone(),
+        cache: cache.clone(),
+        request_id: request_id.clone(),
+        route: route.clone(),
+        limit_remaining: .None,
+        limit: .None,
+        retry_after_ms: .None,
+    })
+}
+
+pub fn GatewayState.begin(
+    mut g: GatewayState,
+    move req: InReq,
+    now_ns: u64,
+    now_s: i64,
+) -> Step {
+    g.seq = g.seq + 1u64
+    let rid: str = make_req_id(g.seq)
+    let route_idx: Option<u64> = g.match_route(req.path)
+    if route_idx is .None {
+        return reply_of(
+            mut g, 404u16, "application/json",
+            json_err_body("not_found", "no route matches ${req.path}"),
+            "BYPASS", rid, "unmatched", req.started_ns, now_ns,
+        )
+    }
+    let ri: u64 = route_idx ?? 0u64
+    let r: RouteConfig = g.cfg.routes[ri]
+    let route_label: str = r.prefix.clone()
+
+    // Auth: HS256 Bearer JWT when the route requires it.
+    let principal: str = req.client.clone()
+    if r.auth {
+        let token: Option<str> = req.bearer
+        if token is .None {
+            g.metrics.note_auth_failed()
+            return reply_of(
+                mut g, 401u16, "application/json",
+                json_err_body("missing_token", "route requires an Authorization: Bearer token"),
+                "BYPASS", rid, route_label, req.started_ns, now_ns,
+            )
+        }
+        let tok: str = token ?? ""
+        let opts: VerifyOptions = VerifyOptions {
+            secret: g.cfg.secret.clone(),
+            now_s,
+            leeway_s: g.cfg.leeway_s,
+            require_exp: g.cfg.require_exp,
+            issuer: g.cfg.issuer.clone(),
+            audience: g.cfg.audience.clone(),
+        }
+        let verified: Result<Claims, JwtError> = jwt_verify(tok, opts)
+        match verified {
+            .Err(err) => {
+                g.metrics.note_auth_failed()
+                return reply_of(
+                    mut g, 401u16, "application/json",
+                    json_err_body(err.code(), "token rejected"),
+                    "BYPASS", rid, route_label, req.started_ns, now_ns,
+                )
+            }
+            .Ok(c) => {
+                principal = c.sub
+            }
+        }
+    }
+
+    // Rate limit: per route, per principal token bucket.
+    let limit_remaining: Option<u64> = .None
+    let limit_total: Option<u64> = .None
+    if g.burst[ri] > 0u64 {
+        let key: str = "${r.prefix}|${principal}"
+        let d: Decision = g.limiters[ri].take(key, 1u64, now_ns)
+        if !d.allowed {
+            g.metrics.note_rate_limited()
+            let body: str = json_err_body("rate_limited", "retry in ${d.retry_after_ms} ms")
+            let latency: u64 = if now_ns > req.started_ns { now_ns - req.started_ns } else { 0u64 }
+            g.metrics.record(route_label.clone(), 429u16, latency, body.len())
+            return .Reply(OutResp {
+                status: 429u16,
+                content_type: "application/json".clone(),
+                body,
+                cache: "BYPASS".clone(),
+                request_id: rid,
+                route: route_label,
+                limit_remaining: .Some(d.remaining),
+                limit: .Some(d.limit),
+                retry_after_ms: .Some(d.retry_after_ms),
+            })
+        }
+        limit_remaining = .Some(d.remaining)
+        limit_total = .Some(d.limit)
+    }
+
+    let is_get: bool = std.text.cmp(req.method, "GET") == .Equal
+    let cacheable: bool = is_get && r.cache_ttl_ms > 0i64
+    let ck: str = cache_key_for(req.method, req.path, req.query)
+
+    // Cache lookup (GET only).
+    if cacheable {
+        match g.cache.get(ck, now_ns) {
+            .Some(hit) => {
+                g.metrics.note_cache_hit()
+                let latency: u64 = if now_ns > req.started_ns { now_ns - req.started_ns } else { 0u64 }
+                g.metrics.record(route_label.clone(), hit.status, latency, hit.body.len())
+                return .Reply(OutResp {
+                    status: hit.status,
+                    content_type: hit.content_type,
+                    body: hit.body,
+                    cache: "HIT".clone(),
+                    request_id: rid,
+                    route: route_label,
+                    limit_remaining,
+                    limit: limit_total,
+                    retry_after_ms: .None,
+                })
+            }
+            .None => ()
+        }
+    }
+
+    // Single-flight: coalesce concurrent misses on the same cache key.
+    if cacheable {
+        match g.flights.begin(ck, now_ns) {
+            .Waiter => {
+                return .Wait { cache_key: ck, request_id: rid, route: route_label }
+            }
+            .Leader => ()
+        }
+    }
+
+    // Circuit breaker.
+    let probe: bool = false
+    if r.breaker {
+        let permit: Permit = g.breakers[ri].allow(now_ns)
+        match permit {
+            .Rejected => {
+                if cacheable { let _ = g.flights.finish(ck) }
+                g.metrics.note_breaker_open()
+                let body: str = json_err_body("breaker_open", "upstream ${r.upstream} is circuit-broken")
+                let latency: u64 = if now_ns > req.started_ns { now_ns - req.started_ns } else { 0u64 }
+                g.metrics.record(route_label.clone(), 503u16, latency, body.len())
+                return .Reply(OutResp {
+                    status: 503u16,
+                    content_type: "application/json".clone(),
+                    body,
+                    cache: "BYPASS".clone(),
+                    request_id: rid,
+                    route: route_label,
+                    limit_remaining,
+                    limit: limit_total,
+                    retry_after_ms: .Some(r.cooldown_ms),
+                })
+            }
+            .Probe => { probe = true }
+            .Allowed => ()
+        }
+    }
+
+    .Proxy(ProxyPlan {
+        route_idx: ri,
+        route_prefix: route_label,
+        upstream: r.upstream.clone(),
+        method: req.method.clone(),
+        path: forward_path(r, req.path),
+        query: req.query.clone(),
+        content_type: req.content_type.clone(),
+        body: req.body,
+        request_id: rid,
+        started_ns: req.started_ns,
+        cache_key: ck,
+        cache_ttl_ms: r.cache_ttl_ms,
+        cacheable,
+        probe,
+        limit: limit_total,
+        limit_remaining,
+    })
+}
+
+/// Finishes a proxied request: breaker bookkeeping, cache store, single-flight release,
+/// latency metrics and the final response.
+pub fn GatewayState.finish(mut g: GatewayState, plan: ProxyPlan, outcome: UpstreamOutcome, now_ns: u64) -> OutResp {
+    let ri: u64 = plan.route_idx
+    let ok: bool = outcome.ok && outcome.status < 500u16
+    if g.cfg.routes[ri].breaker {
+        if ok {
+            g.breakers[ri].record_success()
+        } else {
+            g.breakers[ri].record_failure(now_ns)
+        }
+    }
+    if !outcome.ok { g.metrics.note_upstream_error() }
+    if plan.cacheable {
+        let _ = g.flights.finish(plan.cache_key)
+        if outcome.ok && outcome.status == 200u16 {
+            let _ = g.cache.put(
+                plan.cache_key, outcome.status, outcome.content_type.clone(),
+                outcome.body.clone(), plan.cache_ttl_ms, now_ns,
+            )
+        }
+    }
+    let latency: u64 = if now_ns > plan.started_ns { now_ns - plan.started_ns } else { 0u64 }
+    g.metrics.record(plan.route_prefix.clone(), outcome.status, latency, outcome.body.len())
+    OutResp {
+        status: outcome.status,
+        content_type: outcome.content_type.clone(),
+        body: outcome.body.clone(),
+        cache: if plan.cacheable { "MISS".clone() } else { "BYPASS".clone() },
+        request_id: plan.request_id.clone(),
+        route: plan.route_prefix.clone(),
+        limit_remaining: plan.limit_remaining,
+        limit: plan.limit,
+        retry_after_ms: .None,
+    }
+}
+
+/// A waiter re-checking the cache after another request's flight landed.
+pub fn GatewayState.poll_cache(mut g: GatewayState, cache_key: str, request_id: str, route: str, started_ns: u64, now_ns: u64) -> Step {
+    match g.cache.get(cache_key, now_ns) {
+        .Some(hit) => {
+            g.metrics.note_cache_hit()
+            let latency: u64 = if now_ns > started_ns { now_ns - started_ns } else { 0u64 }
+            g.metrics.record(route.clone(), hit.status, latency, hit.body.len())
+            .Reply(OutResp {
+                status: hit.status,
+                content_type: hit.content_type,
+                body: hit.body,
+                cache: "HIT".clone(),
+                request_id: request_id.clone(),
+                route: route.clone(),
+                limit_remaining: .None,
+                limit: .None,
+                retry_after_ms: .None,
+            })
+        }
+        .None => .Wait { cache_key: cache_key.clone(), request_id: request_id.clone(), route: route.clone() },
+    }
+}
+
+pub fn GatewayState.flight_active(g: GatewayState) -> bool {
+    g.flights.in_flight() > 0u64
+}
+
+pub fn GatewayState.gc(mut g: GatewayState, now_ns: u64, idle_ns: u64) -> u64 {
+    let removed: u64 = 0u64
+    for i in 0..g.limiters.len() {
+        removed = removed + g.limiters[i].gc(now_ns, idle_ns)
+    }
+    removed = removed + g.flights.cancel_stale(now_ns, 30_000_000_000u64)
+    removed
+}
+
+/// `POST /api/cache/clear`.
+pub fn GatewayState.clear_cache(mut g: GatewayState) -> u64 {
+    g.cache.clear()
+}
+
+pub fn GatewayState.cache_entries(g: GatewayState) -> u64 {
+    g.cache.len()
+}
+
+pub fn GatewayState.cache_hits(g: GatewayState) -> u64 {
+    g.cache.hits()
+}
+
+pub fn GatewayState.cache_misses(g: GatewayState) -> u64 {
+    g.cache.misses()
+}
+
+pub fn GatewayState.total_requests(g: GatewayState) -> u64 {
+    g.metrics.total()
+}
+
+/// Full admin snapshot: metrics + cache + per-route breaker + limiter top keys + flights.
+pub fn GatewayState.stats_json(g: GatewayState, now_ns: u64) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(1024u64)
+    b.push_str("{\"uptime_ms\":")
+    b.push_u64(if now_ns > g.start_ns { (now_ns - g.start_ns) / 1_000_000u64 } else { 0u64 })
+    b.push_str(",\"metrics\":")
+    let m: str = g.metrics.snapshot_json(now_ns)
+    b.push_str(m)
+    b.push_str(",\"cache\":")
+    let c: str = g.cache.stats_json()
+    b.push_str(c)
+    b.push_str(",\"flights\":")
+    let f: str = g.flights.stats_json()
+    b.push_str(f)
+    b.push_str(",\"breakers\":[")
+    for i in 0..g.breakers.len() {
+        if i > 0u64 { b.push_str(",") }
+        b.push_str("{\"route\":\"")
+        b.push_str(json_escape(g.cfg.routes[i].prefix))
+        b.push_str("\",\"upstream\":\"")
+        b.push_str(json_escape(g.cfg.routes[i].upstream))
+        b.push_str("\",")
+        let bs: str = g.breakers[i].stats_json()
+        // splice the breaker's fields into the route object
+        b.push_str(bs[1..bs.len() - 1])
+        b.push_str("}")
+    }
+    b.push_str("],\"limiters\":[")
+    for i in 0..g.limiters.len() {
+        if i > 0u64 { b.push_str(",") }
+        b.push_str("{\"route\":\"")
+        b.push_str(json_escape(g.cfg.routes[i].prefix))
+        b.push_str("\",")
+        let ls: str = g.limiters[i].stats_json(now_ns, 5u64)
+        b.push_str(ls[1..ls.len() - 1])
+        b.push_str("}")
+    }
+    b.push_str("],\"routes\":[")
+    for i in 0..g.cfg.routes.len() {
+        if i > 0u64 { b.push_str(",") }
+        let r: RouteConfig = g.cfg.routes[i]
+        b.push_str("{\"prefix\":\"")
+        b.push_str(json_escape(r.prefix))
+        b.push_str("\",\"upstream\":\"")
+        b.push_str(json_escape(r.upstream))
+        b.push_str("\",\"strip_prefix\":")
+        b.push_str(if r.strip_prefix { "true" } else { "false" })
+        b.push_str(",\"auth\":")
+        b.push_str(if r.auth { "true" } else { "false" })
+        b.push_str(",\"limit_rps\":")
+        b.push_u64(r.limit_rps)
+        b.push_str(",\"cache_ttl_ms\":")
+        b.push_i64(r.cache_ttl_ms)
+        b.push_str(",\"breaker\":")
+        b.push_str(if r.breaker { "true" } else { "false" })
+        b.push_str("}")
+    }
+    b.push_str("]}")
+    b.finish()
+}
+
+/// Route table JSON for `GET /api/routes`.
+pub fn GatewayState.routes_json(g: GatewayState) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(256u64)
+    b.push_str("{\"routes\":[")
+    for i in 0..g.cfg.routes.len() {
+        if i > 0u64 { b.push_str(",") }
+        let r: RouteConfig = g.cfg.routes[i]
+        b.push_str("{\"prefix\":\"")
+        b.push_str(json_escape(r.prefix))
+        b.push_str("\",\"upstream\":\"")
+        b.push_str(json_escape(r.upstream))
+        b.push_str("\",\"strip_prefix\":")
+        b.push_str(if r.strip_prefix { "true" } else { "false" })
+        b.push_str(",\"auth\":")
+        b.push_str(if r.auth { "true" } else { "false" })
+        b.push_str(",\"limit_rps\":")
+        b.push_u64(r.limit_rps)
+        b.push_str(",\"cache_ttl_ms\":")
+        b.push_i64(r.cache_ttl_ms)
+        b.push_str(",\"breaker\":")
+        b.push_str(if r.breaker { "true" } else { "false" })
+        b.push_str("}")
+    }
+    b.push_str("],\"count\":")
+    b.push_u64(g.cfg.routes.len())
+    b.push_str("}")
+    b.finish()
+}
+
+test "gateway config: decodes the object form with defaults" {
+    let text: str = "{\"secret\":\"s3cret\",\"routes\":[{\"prefix\":\"/api/\",\"upstream\":\"http://127.0.0.1:9000\",\"strip_prefix\":true,\"auth\":true,\"limit_rps\":50,\"cache_ttl_ms\":1000,\"breaker\":true}]}"
+    let cfg: GatewayConfig = GatewayConfig.decode(text) catch { std.json.Bad { .. } => GatewayConfig {} }
+    assert cfg.secret == "s3cret"
+    assert cfg.cache_max_bytes == 8_388_608u64
+    assert cfg.require_exp
+    assert cfg.routes.len() == 1u64
+    let r: RouteConfig = cfg.routes[0]
+    assert r.prefix == "/api/"
+    assert r.upstream == "http://127.0.0.1:9000"
+    assert r.strip_prefix && r.auth && r.breaker
+    assert r.limit_rps == 50u64
+    assert r.cache_ttl_ms == 1000i64
+    assert r.failure_threshold == 5u64
+    assert r.cooldown_ms == 5000u64
+}
+
+test "gateway config: decodes the bare route array form" {
+    let text: str = " [{\"prefix\":\"/svc/\",\"upstream\":\"http://127.0.0.1:8115\",\"strip_prefix\":true}] "
+    let cfg: GatewayConfig = GatewayConfig.decode(text) catch { std.json.Bad { .. } => GatewayConfig {} }
+    assert cfg.routes.len() == 1u64
+    assert cfg.routes[0].prefix == "/svc/"
+    assert !cfg.routes[0].auth
+    assert cfg.routes[0].limit_rps == 0u64
+}
+
+test "gateway: longest prefix match and forwarded path" {
+    let cfg: GatewayConfig = GatewayConfig {
+        secret: "x".clone(),
+        routes: [
+            RouteConfig { prefix: "/a/", upstream: "http://up1", strip_prefix: true },
+            RouteConfig { prefix: "/a/deep/", upstream: "http://up2", strip_prefix: true },
+            RouteConfig { prefix: "/keep/", upstream: "http://up3", strip_prefix: false },
+        ],
+    }
+    let g: GatewayState = GatewayState.new(cfg, 0u64)
+    assert g.match_route("/a/x") == .Some(0u64)
+    assert g.match_route("/a/deep/x") == .Some(1u64)
+    assert g.match_route("/nope") == .None
+    assert forward_path(g.cfg.routes[0], "/a/x/y") == "/x/y"
+    assert forward_path(g.cfg.routes[0], "/a/") == "/"
+    assert forward_path(g.cfg.routes[2], "/keep/z") == "/keep/z"
+    assert cache_key_for("GET", "/a/x", "") == "GET /a/x"
+    assert cache_key_for("GET", "/a/x", "q=1") == "GET /a/x?q=1"
+}
+
+test "gateway pipeline: 404, 401, rate limit, cache HIT and breaker 503" {
+    let cfg: GatewayConfig = GatewayConfig {
+        secret: "test-secret".clone(),
+        routes: [
+            RouteConfig {
+                prefix: "/open/", upstream: "http://up/open", strip_prefix: true,
+                auth: false, limit_rps: 0u64, cache_ttl_ms: 0i64, breaker: false,
+            },
+            RouteConfig {
+                prefix: "/svc/", upstream: "http://up/svc", strip_prefix: true,
+                auth: true, limit_rps: 2u64, cache_ttl_ms: 60000i64, breaker: true,
+                failure_threshold: 2u64, cooldown_ms: 60000u64,
+            },
+        ],
+    }
+    let g: GatewayState = GatewayState.new(cfg, 1_000_000_000u64)
+    let t: u64 = 10_000_000_000u64
+    let now_s: i64 = 1700000100i64
+    // no route
+    let step: Step = g.begin(InReq { method: "GET".clone(), path: "/zzz".clone(), query: "".clone(), bearer: .None, client: "t".clone(), content_type: "".clone(), body: Vec.new<u8>(), started_ns: t }, t, now_s)
+    match step {
+        .Reply(r) => { assert r.status == 404u16; assert r.cache == "BYPASS" }
+        _ => assert false,
+    }
+    // missing token
+    let step2: Step = g.begin(InReq { method: "GET".clone(), path: "/svc/x".clone(), query: "".clone(), bearer: .None, client: "t".clone(), content_type: "".clone(), body: Vec.new<u8>(), started_ns: t }, t, now_s)
+    match step2 {
+        .Reply(r) => { assert r.status == 401u16; assert std.text.contains(r.body, "missing_token") }
+        _ => assert false,
+    }
+    // bad token
+    let step3: Step = g.begin(InReq { method: "GET".clone(), path: "/svc/x".clone(), query: "".clone(), bearer: .Some("abc.def.ghi".clone()), client: "t".clone(), content_type: "".clone(), body: Vec.new<u8>(), started_ns: t }, t, now_s)
+    match step3 {
+        .Reply(r) => { assert r.status == 401u16; assert std.text.contains(r.body, "jwt_") }
+        _ => assert false,
+    }
+    // valid token, first call is a cache miss -> Proxy plan
+    let token: str = jwt_sign("test-secret", "{\"alg\":\"HS256\",\"typ\":\"JWT\"}", "{\"sub\":\"u1\",\"exp\":1700000600}")
+    let req: InReq = InReq { method: "GET".clone(), path: "/svc/x".clone(), query: "".clone(), bearer: .Some(token.clone()), client: "t".clone(), content_type: "".clone(), body: Vec.new<u8>(), started_ns: t }
+    let step4: Step = g.begin(req, t, now_s)
+    let plan: ProxyPlan = match step4 {
+        .Proxy(p) => p,
+        _ => { assert false; ProxyPlan { route_idx: 0u64, route_prefix: "".clone(), upstream: "".clone(), method: "".clone(), path: "".clone(), query: "".clone(), content_type: "".clone(), body: Vec.new<u8>(), request_id: "".clone(), started_ns: 0u64, cache_key: "".clone(), cache_ttl_ms: 0i64, cacheable: false, probe: false, limit: .None, limit_remaining: .None } }
+    }
+    assert plan.path == "/x"
+    assert plan.upstream == "http://up/svc"
+    assert plan.limit == .Some(2u64)
+    let out: OutResp = g.finish(plan, UpstreamOutcome { ok: true, status: 200u16, content_type: "application/json".clone(), body: "{\"up\":true}".clone() }, t + 1_000_000u64)
+    assert out.status == 200u16
+    assert out.cache == "MISS"
+    // second call: cache HIT, no upstream call
+    let step5: Step = g.begin(InReq { method: "GET".clone(), path: "/svc/x".clone(), query: "".clone(), bearer: .Some(token.clone()), client: "t".clone(), content_type: "".clone(), body: Vec.new<u8>(), started_ns: t }, t + 2_000_000u64, now_s)
+    match step5 {
+        .Reply(r) => { assert r.status == 200u16; assert r.cache == "HIT"; assert r.body == "{\"up\":true}" }
+        _ => assert false,
+    }
+    // third call with the same token: bucket capacity 2 is exhausted -> 429
+    let step6: Step = g.begin(InReq { method: "POST".clone(), path: "/svc/x".clone(), query: "".clone(), bearer: .Some(token.clone()), client: "t".clone(), content_type: "application/json".clone(), body: Vec.new<u8>(), started_ns: t + 3_000_000u64 }, t + 3_000_000u64, now_s)
+    match step6 {
+        .Reply(r) => {
+            assert r.status == 429u16
+            assert r.retry_after_ms is .Some(_)
+            let ra: u64 = r.retry_after_ms ?? 0u64
+            assert ra > 0u64 && ra <= 500u64
+        }
+        _ => assert false,
+    }
+    // another principal is unaffected by the first one's bucket
+    let token2: str = jwt_sign("test-secret", "{\"alg\":\"HS256\",\"typ\":\"JWT\"}", "{\"sub\":\"u2\",\"exp\":1700000600}")
+    let step7: Step = g.begin(InReq { method: "POST".clone(), path: "/svc/x".clone(), query: "".clone(), bearer: .Some(token2.clone()), client: "t".clone(), content_type: "application/json".clone(), body: Vec.new<u8>(), started_ns: t + 4_000_000u64 }, t + 4_000_000u64, now_s)
+    match step7 {
+        .Proxy(p) => { assert p.path == "/x" }
+        _ => assert false,
+    }
+    // breaker: two upstream failures open it, the third request gets 503
+    let cfg2: GatewayConfig = GatewayConfig {
+        secret: "test-secret".clone(),
+        routes: [RouteConfig {
+            prefix: "/brk/", upstream: "http://up/brk", strip_prefix: true,
+            auth: false, limit_rps: 0u64, cache_ttl_ms: 0i64, breaker: true,
+            failure_threshold: 2u64, cooldown_ms: 1000u64,
+        }],
+    }
+    let g2: GatewayState = GatewayState.new(cfg2, 0u64)
+    let s1: Step = g2.begin(InReq { method: "GET".clone(), path: "/brk/a".clone(), query: "".clone(), bearer: .None, client: "t".clone(), content_type: "".clone(), body: Vec.new<u8>(), started_ns: t }, t, now_s)
+    let p1: ProxyPlan = match s1 { .Proxy(p) => p, _ => { assert false; ProxyPlan { route_idx: 0u64, route_prefix: "".clone(), upstream: "".clone(), method: "".clone(), path: "".clone(), query: "".clone(), content_type: "".clone(), body: Vec.new<u8>(), request_id: "".clone(), started_ns: 0u64, cache_key: "".clone(), cache_ttl_ms: 0i64, cacheable: false, probe: false, limit: .None, limit_remaining: .None } } }
+    g2.finish(p1, UpstreamOutcome { ok: true, status: 502u16, content_type: "text/plain".clone(), body: "bad".clone() }, t)
+    let s2: Step = g2.begin(InReq { method: "GET".clone(), path: "/brk/a".clone(), query: "".clone(), bearer: .None, client: "t".clone(), content_type: "".clone(), body: Vec.new<u8>(), started_ns: t }, t, now_s)
+    let p2: ProxyPlan = match s2 { .Proxy(p) => p, _ => { assert false; p1_clone() } }
+    g2.finish(p2, UpstreamOutcome { ok: true, status: 500u16, content_type: "text/plain".clone(), body: "bad".clone() }, t)
+    let s3: Step = g2.begin(InReq { method: "GET".clone(), path: "/brk/a".clone(), query: "".clone(), bearer: .None, client: "t".clone(), content_type: "".clone(), body: Vec.new<u8>(), started_ns: t }, t, now_s)
+    match s3 {
+        .Reply(r) => { assert r.status == 503u16; assert std.text.contains(r.body, "breaker_open") }
+        _ => assert false,
+    }
+    let stats: str = g2.stats_json(t)
+    assert std.text.contains(stats, "\"breaker_open\":1")
+    assert std.text.contains(stats, "\"state\":\"open\"")
+}
+
+priv fn p1_clone() -> ProxyPlan {
+    ProxyPlan { route_idx: 0u64, route_prefix: "".clone(), upstream: "".clone(), method: "".clone(), path: "".clone(), query: "".clone(), content_type: "".clone(), body: Vec.new<u8>(), request_id: "".clone(), started_ns: 0u64, cache_key: "".clone(), cache_ttl_ms: 0i64, cacheable: false, probe: false, limit: .None, limit_remaining: .None }
+}
+
+test "gateway pipeline: single-flight Wait, then waiter sees the cache" {
+    let cfg: GatewayConfig = GatewayConfig {
+        secret: "test-secret".clone(),
+        routes: [RouteConfig {
+            prefix: "/sf/", upstream: "http://up/sf", strip_prefix: true,
+            auth: false, limit_rps: 0u64, cache_ttl_ms: 60000i64, breaker: false,
+        }],
+    }
+    let g: GatewayState = GatewayState.new(cfg, 0u64)
+    let t: u64 = 10_000_000_000u64
+    let mk: InReq = InReq { method: "GET".clone(), path: "/sf/x".clone(), query: "".clone(), bearer: .None, client: "t".clone(), content_type: "".clone(), body: Vec.new<u8>(), started_ns: t }
+    let s1: Step = g.begin(mk, t, 1700000100i64)
+    let p1: ProxyPlan = match s1 { .Proxy(p) => p, _ => { assert false; p1_clone() } }
+    let mk2: InReq = InReq { method: "GET".clone(), path: "/sf/x".clone(), query: "".clone(), bearer: .None, client: "t".clone(), content_type: "".clone(), body: Vec.new<u8>(), started_ns: t }
+    let s2: Step = g.begin(mk2, t + 1000u64, 1700000100i64)
+    match s2 {
+        .Wait { cache_key, request_id, route } => {
+            assert cache_key == "GET /sf/x"
+            assert request_id == "req-2"
+            assert route == "/sf/"
+            // still missing while the leader runs
+            assert g.poll_cache(cache_key.clone(), request_id.clone(), route.clone(), t, t + 2000u64) is .Wait { .. }
+            g.finish(p1, UpstreamOutcome { ok: true, status: 200u16, content_type: "application/json".clone(), body: "{\"v\":1}".clone() }, t + 5_000_000u64)
+            match g.poll_cache(cache_key, request_id, route, t, t + 6_000_000u64) {
+                .Reply(r) => { assert r.status == 200u16; assert r.cache == "HIT"; assert r.body == "{\"v\":1}" }
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+    assert g.flight_active() == false
+    assert g.cache_hits() >= 1u64
+}
