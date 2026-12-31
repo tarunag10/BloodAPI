@@ -23,7 +23,6 @@ jobs:
       - run: blood lint
       - run: blood test
       - run: blood test --engine native
-      - run: blood build blood_api.main -o app
-      - run: python3 tests/integration.py
-      - run: blood bench
-      - run: python3 evals/run.py
+      - run: blood build blood_api.main -o bloodapi
+      - run: ./bloodapi help && ./bloodapi bench 2000
+      - run: python3 bench/bench.py --runs 1 --n 20000

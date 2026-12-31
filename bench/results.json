@@ -1,0 +1,129 @@
+{
+  "generated_at": "2026-12-31T13:47:46+0100",
+  "host": {
+    "cpu_model": "AMD EPYC Processor (with IBPB)",
+    "nproc": 8,
+    "os": "Linux-6.8.0-163-generic-x86_64-with-glibc2.39",
+    "python": "3.14.9"
+  },
+  "methodology": {
+    "runs": 3,
+    "n": 200000,
+    "keys": 64,
+    "blood_command": "/home/tarun/work/blood-fleet/work/BloodAPI/bloodapi bench 200000",
+    "python_baseline": "bench/baseline.py \u2014 same pipeline in Python: longest-prefix route match, HS256 JWT verify (stdlib hmac + base64 + json), per-key token bucket, OrderedDict LRU+TTL cache, single-flight/breaker bookkeeping, latency recording; in-process loop, no sockets",
+    "note": "Blood percentiles are log-linear histogram bucket upper bounds; Python percentiles are nearest-rank over exact per-request samples."
+  },
+  "medians": {
+    "blood": {
+      "req_per_s": 190011.54619411312,
+      "elapsed_ms": 1052.567615,
+      "p50_ns": 5000,
+      "p95_ns": 7000,
+      "p99_ns": 23000,
+      "cache_hit_ratio": 0.99968
+    },
+    "python": {
+      "req_per_s": 45247.71760263805,
+      "elapsed_ms": 4420.112452,
+      "p50_ns": 16181,
+      "p95_ns": 36991,
+      "p99_ns": 94482,
+      "cache_hit_ratio": 0.99968
+    },
+    "speedup_blood_over_python": 4.199362006781863
+  },
+  "raw": {
+    "blood": [
+      {
+        "n": 200000,
+        "keys": 64,
+        "elapsed_ns": 1424909639,
+        "elapsed_ms": 1424.909639,
+        "req_per_s": 140359.7775788504,
+        "p50_ns": 5000,
+        "p95_ns": 6000,
+        "p99_ns": 28000,
+        "cache_hits": 199936,
+        "cache_misses": 64,
+        "cache_hit_ratio": 0.99968,
+        "requests": 200000
+      },
+      {
+        "n": 200000,
+        "keys": 64,
+        "elapsed_ns": 1052567615,
+        "elapsed_ms": 1052.567615,
+        "req_per_s": 190011.54619411312,
+        "p50_ns": 5000,
+        "p95_ns": 7000,
+        "p99_ns": 23000,
+        "cache_hits": 199936,
+        "cache_misses": 64,
+        "cache_hit_ratio": 0.99968,
+        "requests": 200000
+      },
+      {
+        "n": 200000,
+        "keys": 64,
+        "elapsed_ns": 1031709149,
+        "elapsed_ms": 1031.709149,
+        "req_per_s": 193853.08368531291,
+        "p50_ns": 5000,
+        "p95_ns": 7000,
+        "p99_ns": 20000,
+        "cache_hits": 199936,
+        "cache_misses": 64,
+        "cache_hit_ratio": 0.99968,
+        "requests": 200000
+      }
+    ],
+    "python": [
+      {
+        "n": 200000,
+        "keys": 64,
+        "elapsed_ns": 4282165126,
+        "elapsed_ms": 4282.165126,
+        "req_per_s": 46705.34510349941,
+        "p50_ns": 16040,
+        "p95_ns": 36991,
+        "p99_ns": 91862,
+        "cache_hits": 199936,
+        "cache_misses": 64,
+        "cache_hit_ratio": 0.99968,
+        "requests": 200000,
+        "ok_2xx": 200000
+      },
+      {
+        "n": 200000,
+        "keys": 64,
+        "elapsed_ns": 4655717059,
+        "elapsed_ms": 4655.717059,
+        "req_per_s": 42957.936976298544,
+        "p50_ns": 16491,
+        "p95_ns": 38921,
+        "p99_ns": 101643,
+        "cache_hits": 199936,
+        "cache_misses": 64,
+        "cache_hit_ratio": 0.99968,
+        "requests": 200000,
+        "ok_2xx": 200000
+      },
+      {
+        "n": 200000,
+        "keys": 64,
+        "elapsed_ns": 4420112452,
+        "elapsed_ms": 4420.112452,
+        "req_per_s": 45247.71760263805,
+        "p50_ns": 16181,
+        "p95_ns": 36091,
+        "p99_ns": 94482,
+        "cache_hits": 199936,
+        "cache_misses": 64,
+        "cache_hit_ratio": 0.99968,
+        "requests": 200000,
+        "ok_2xx": 200000
+      }
+    ]
+  }
+}

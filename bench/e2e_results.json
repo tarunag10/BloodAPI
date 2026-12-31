@@ -1,0 +1,186 @@
+{
+  "generated_at": "2026-12-31T14:37:15+0100",
+  "host": {
+    "cpu_model": "AMD EPYC Processor (with IBPB)",
+    "nproc": 8,
+    "os": "Linux-6.8.0-163-generic-x86_64-with-glibc2.39",
+    "python": "3.14.9",
+    "node": "v26.15.1"
+  },
+  "methodology": {
+    "runs": 3,
+    "n": 5000,
+    "loadgen": "bench/loadgen.py \u2014 Python http.client, keep-alive, per-thread connections, sequential (1) and 8 threads",
+    "blood_target": "http://127.0.0.1:8114/e2e/bulk?x=N -> ./bloodapi serve --config bench/gateway_e2e.json -> http://127.0.0.1:8117 (bench/echo_server.py)",
+    "node_target": "http://127.0.0.1:8116/bulk?x=N -> bench/echo_server.js (node:http)",
+    "fairness_note": "The Blood row includes routing, breaker check, metrics, HTTP proxy and the upstream loopback hop; the Node row is a bare echo server. This is a full-gateway vs bare-server comparison, not an equal-work comparison."
+  },
+  "cases": [
+    {
+      "threads": 1,
+      "n": 5000,
+      "blood": {
+        "req_per_s": 231.1387796853654,
+        "p50_us": 2569.66,
+        "p95_us": 12282.172,
+        "p99_us": 31447.62,
+        "errors": 0,
+        "raw": [
+          {
+            "requests": 5000,
+            "errors": 0,
+            "threads": 1,
+            "elapsed_ms": 22315.823723,
+            "req_per_s": 224.0562599016547,
+            "p50_us": 2569.66,
+            "p95_us": 12282.172,
+            "p99_us": 35904.081
+          },
+          {
+            "requests": 5000,
+            "errors": 0,
+            "threads": 1,
+            "elapsed_ms": 20828.30742,
+            "req_per_s": 240.05791249263208,
+            "p50_us": 2258.531,
+            "p95_us": 11063.519,
+            "p99_us": 31447.62
+          },
+          {
+            "requests": 5000,
+            "errors": 0,
+            "threads": 1,
+            "elapsed_ms": 21632.025603,
+            "req_per_s": 231.1387796853654,
+            "p50_us": 2639.301,
+            "p95_us": 12865.857,
+            "p99_us": 30156.375
+          }
+        ]
+      },
+      "node": {
+        "req_per_s": 587.5727631762958,
+        "p50_us": 915.865,
+        "p95_us": 4547.293,
+        "p99_us": 11955.173,
+        "errors": 0,
+        "raw": [
+          {
+            "requests": 5000,
+            "errors": 0,
+            "threads": 1,
+            "elapsed_ms": 8217.003759,
+            "req_per_s": 608.4943060326035,
+            "p50_us": 915.865,
+            "p95_us": 4547.293,
+            "p99_us": 10722.25
+          },
+          {
+            "requests": 5000,
+            "errors": 0,
+            "threads": 1,
+            "elapsed_ms": 8509.584367,
+            "req_per_s": 587.5727631762958,
+            "p50_us": 915.914,
+            "p95_us": 4104.041,
+            "p99_us": 11955.173
+          },
+          {
+            "requests": 5000,
+            "errors": 0,
+            "threads": 1,
+            "elapsed_ms": 8583.430183,
+            "req_per_s": 582.5176990316529,
+            "p50_us": 775.721,
+            "p95_us": 5247.912,
+            "p99_us": 15059.357
+          }
+        ]
+      },
+      "speedup_blood_over_node": 0.39337898924360853
+    },
+    {
+      "threads": 8,
+      "n": 5000,
+      "blood": {
+        "req_per_s": 378.2251099962529,
+        "p50_us": 13215.747,
+        "p95_us": 60556.997,
+        "p99_us": 127099.086,
+        "errors": 0,
+        "raw": [
+          {
+            "requests": 5000,
+            "errors": 0,
+            "threads": 8,
+            "elapsed_ms": 13609.405211,
+            "req_per_s": 367.3929846661247,
+            "p50_us": 13215.747,
+            "p95_us": 64596.286,
+            "p99_us": 127486.325
+          },
+          {
+            "requests": 5000,
+            "errors": 0,
+            "threads": 8,
+            "elapsed_ms": 13219.640547,
+            "req_per_s": 378.2251099962529,
+            "p50_us": 14092.861,
+            "p95_us": 60556.997,
+            "p99_us": 127099.086
+          },
+          {
+            "requests": 5000,
+            "errors": 0,
+            "threads": 8,
+            "elapsed_ms": 11666.966898,
+            "req_per_s": 428.56039994911794,
+            "p50_us": 11443.639,
+            "p95_us": 58608.524,
+            "p99_us": 123545.319
+          }
+        ]
+      },
+      "node": {
+        "req_per_s": 1103.7056270096834,
+        "p50_us": 4350.448,
+        "p95_us": 20842.563,
+        "p99_us": 49124.908,
+        "errors": 0,
+        "raw": [
+          {
+            "requests": 5000,
+            "errors": 0,
+            "threads": 8,
+            "elapsed_ms": 5743.516793,
+            "req_per_s": 870.5467712906885,
+            "p50_us": 5076.847,
+            "p95_us": 26627.83,
+            "p99_us": 71608.805
+          },
+          {
+            "requests": 5000,
+            "errors": 0,
+            "threads": 8,
+            "elapsed_ms": 4530.193448,
+            "req_per_s": 1103.7056270096834,
+            "p50_us": 4350.448,
+            "p95_us": 20842.563,
+            "p99_us": 49124.908
+          },
+          {
+            "requests": 5000,
+            "errors": 0,
+            "threads": 8,
+            "elapsed_ms": 4502.1518,
+            "req_per_s": 1110.5800564076937,
+            "p50_us": 4315.897,
+            "p95_us": 20770.231,
+            "p99_us": 46752.663
+          }
+        ]
+      },
+      "speedup_blood_over_node": 0.34268658303482086
+    }
+  ]
+}

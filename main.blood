@@ -91,9 +91,9 @@ struct BenchOut {
     elapsed_ns: u64,
     elapsed_ms: f64,
     req_per_s: f64,
-    p50_us: u64,
-    p95_us: u64,
-    p99_us: u64,
+    p50_ns: u64,
+    p95_ns: u64,
+    p99_ns: u64,
     cache_hits: u64,
     cache_misses: u64,
     cache_hit_ratio: f64,
@@ -133,6 +133,7 @@ fn bench_cmd(n: u64) -> u8 needs { std.sys.Host } {
         body: payload.clone(),
     }
     let now_s: i64 = 1_700_000_000i64
+    let lat: Histogram = Histogram.new()
     for i in 0..n {
         let k: u64 = i % keys
         let now: u64 = std.perf.now_ns()
@@ -158,6 +159,7 @@ fn bench_cmd(n: u64) -> u8 needs { std.sys.Host } {
                 let _ = g.poll_cache(cache_key, request_id, route, now, done)
             }
         }
+        lat.observe(std.perf.now_ns() - now)
     }
     let t1: u64 = std.perf.now_ns()
     let elapsed: u64 = t1 - t0
@@ -173,9 +175,9 @@ fn bench_cmd(n: u64) -> u8 needs { std.sys.Host } {
         elapsed_ns: elapsed,
         elapsed_ms: elapsed.to_f64() / 1_000_000.0,
         req_per_s: rps,
-        p50_us: g.p50_ns() / 1000u64,
-        p95_us: g.p95_ns() / 1000u64,
-        p99_us: g.p99_ns() / 1000u64,
+        p50_ns: lat.percentile_ns(50u64),
+        p95_ns: lat.percentile_ns(95u64),
+        p99_ns: lat.percentile_ns(99u64),
         cache_hits: hits,
         cache_misses: misses,
         cache_hit_ratio: ratio,

@@ -1,0 +1,16 @@
+{
+  "secret": "e2e-secret",
+  "routes": [
+    {
+      "prefix": "/e2e/",
+      "upstream": "http://127.0.0.1:8117",
+      "strip_prefix": true,
+      "auth": false,
+      "limit_rps": 0,
+      "cache_ttl_ms": 0,
+      "breaker": true,
+      "failure_threshold": 1000,
+      "cooldown_ms": 1000
+    }
+  ]
+}

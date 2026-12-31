@@ -1,33 +1,89 @@
 # BloodAPI architecture
 
-## Layers
+BloodAPI is an HTTP edge gateway written in Blood 0.0.28. One binary contains pure engines, a
+pipeline state machine, an `http.App` layer, an inline dashboard and a CLI.
 
-1. **Domain (`workflow.blood`)** — pure, capability-free functions and records.
-   - `Item { status: u64, latency_ms: u64 }`, `Request { items: Vec<Item> }`, `Response { ...16 fields... }` with `@derive(std.Json)` so decode/encode are generated.
-   - `plan(req: Request) -> Response`: validates in one pass, accumulating counts, `min_ms`/`max_ms`, `total_ms` (overflow-checked with `bloodworks.fits`) and a `latencies` vector. After the pass it rounds `avg_ms` and `error_rate_pct` half-up using quotient/remainder (no multiplication overflow), sorts the latencies and reads nearest-rank `p50_ms`/`p95_ms`.
-   - `process_json(text) -> str fails { std.json.Bad }`: rejects text over 1 MiB with an encoded `bad("input too large")`, then decodes, plans, encodes.
-   - Constants `MAX_ITEMS = 4096`, `MAX_INPUT_BYTES = 1048576`.
-   - Error responses are constructed by `bad(message)` with all numeric fields zero, keeping the original strings (`invalid HTTP status`, `latency overflow`, `item limit`).
-2. **CLI (`main.blood`)** — reads stdin up to `MAX_INPUT_BYTES + 1` bytes, calls `process_json`, writes the JSON to stdout. Exit codes: 0 success (including `ok:false` validation results), 1 `std.sys.IoError`, 2 `std.Malformed` / `std.json.Bad`.
-3. **Desktop (`desktop/`)** — separate Blood package depending on `ui` (with FFI allowance) and `bloodworks`.
-   - `kernel.blood` is an exact namespace-renamed snapshot of the domain prefix (everything before `pub fn bench_workflow`), verified by the desktop CI workflow.
-   - `main.blood`: `Msg { Edit(str), Analyze, LoadSample, Clear }`, `State` with input + status + seven summary lines, `analyze_summary(input)` returning a `Summary`, and `draw`/`on` for the `ui.Scene`/`ui.View` API. Status line shows `Ready`, `Analysis complete: N samples`, `Invalid JSON`, `Input exceeds 1 MiB`, `Sample loaded`, or the domain error string.
-4. **Evaluation (`evals/`)** — `eval.blood` declares `namespace blood_api` with `EvalCase`, `EvalReport`, `score_bps`, `threshold_ok`, `responses_equal`, `eval_main`, plus `namespace blood_api.eval_app { pub fn main() }` as the binary entry wrapper (Blood requires entries with `needs` to be `main`). `run.py` builds and asserts `pass_rate_bps >= 9000`.
-5. **Fixtures (`tests/`)** — `cases.json` golden inputs/expected outputs exercised through the compiled `app` binary by `integration.py` (exact JSON equality), plus malformed inputs must exit 2.
+## Modules
 
-## Statistics semantics
+| file | kind | role |
+|---|---|---|
+| `sha256.blood` | pure | SHA-256, HMAC-SHA256, constant-time compare helpers; RFC vectors in tests |
+| `jwt.blood` | pure | base64url (no padding), compact JWS parse, HS256 verify, claims checks (`alg`/`typ`/`exp`/`nbf`/`iat`/`iss`/`aud`), `jwt_sign`, `claims_json` |
+| `ratelimit.blood` | pure + sync | per-key token buckets (capacity, refill/s, retry-after ms), LRU key eviction, idle GC; `SharedLimiter` mutex wrapper |
+| `cache.blood` | pure | LRU + TTL cache keyed by `METHOD path?query`, byte-budgeted eviction, hits/misses/ratio counters |
+| `singleflight.blood` | pure | `FlightTable`: Leader/Waiter roles, finish, stale cancellation, counters |
+| `breaker.blood` | pure | closed/open/half-open breaker with injectable clock, failure threshold, cooldown, probe permits, counters |
+| `metrics.blood` | pure | log-linear latency histogram (1 µs buckets to 512 µs, then log-linear), per-route counters, JSON snapshot with RPS and p50/p95/p99 µs |
+| `gateway.blood` | pure pipeline | `GatewayConfig`/`RouteConfig` JSON decode (object or bare array), `GatewayState` with `begin` → `ProxyPlan`/`Reply`/`Wait`, `finish`, `poll_cache`, `stats_json`/`routes_json` |
+| `server.blood` | effects | `http.App` layer `Gateway`: route table (one RouterBuilder id per endpoint), admin API, `/api/echo`, proxy catch-all via `http.Client`, `local://echo` synthetic upstream, `echo_outcome` |
+| `web_ui.blood` | data | inline dark dashboard HTML/CSS/JS (no CDN); polls `/api/stats`, canvas sparkline, try-it panel |
+| `main.blood` | CLI | `serve`, `bench`, `verify-jwt`, `token`, `help`; provides `std.sys.Host`, `std.tasks.PoolTasks`, `http.DnsLookup`, `tls.Disabled`, `http.Client.Reactor(allow_http, allow_private_ips)` |
+| `server_tests.blood` | tests | HTTP-level tests through `http.call` + `http.Client.Stub` |
 
-- `success` = count(200..=299); `errors` = count(status >= 400) (i.e. 4xx + 5xx).
-- `info_1xx`, `redirect_3xx`, `client_error_4xx`, `server_error_5xx` partition statuses by class.
-- `samples` = number of items processed; all zero when `ok` is false.
-- `avg_ms` = half-up rounded `total_ms / samples`; `error_rate_pct` = half-up rounded `errors * 100 / samples`; both 0 for empty input.
-- `p50_ms`/`p95_ms` = nearest-rank: `index = ceil(p * n / 100) - 1` on ascending sorted latencies; 0 for empty input.
-- Overflow-safety: only `total_ms` can overflow; it is checked per item with `bloodworks.fits`. Rounded divisions use quotient/remainder so neither numerator amplification nor remainder doubling can overflow for `n <= 4096`.
+## Request pipeline (`GatewayState`)
+
+`begin(InReq, now_ns, now_s)` returns one of:
+
+- `Reply(OutResp)` — answered inside the pipeline (404, 401, 429, cache HIT, 503 breaker open).
+- `Wait { cache_key, request_id, route }` — another request is the leader for this cacheable key;
+  the server layer polls `poll_cache` (1 ms waits via `WaitFlag`, up to ~3 s) until the cache has
+  the entry or the leader finished without caching.
+- `Proxy(ProxyPlan)` — the server layer must call the upstream (or `local://echo`) and hand the
+  `UpstreamOutcome` to `finish(plan, outcome, done_ns)`.
+
+Order: `seq` request id → longest-prefix route match (404) → auth (only if `route.auth`; missing
+token → `missing_token`, invalid → `jwt_*`) → token bucket per `prefix|principal` (429 +
+`retry_after_ms`, `Retry-After = ms/1000 + 1`) → GET cache lookup when `cache_ttl_ms > 0`
+(HIT returns cached status/body/CT) → single-flight `begin` when cacheable (Waiter) → breaker
+`allow` when `route.breaker` (Rejected → 503 `breaker_open`, Probe sets `probe`) → `Proxy`.
+
+`finish` records breaker success (`ok && status < 500`) or failure, notes upstream errors, releases
+the flight, stores 200 responses in the cache when cacheable, records latency/bytes per route,
+and returns an `OutResp` with `X-Cache` (`MISS` when cacheable else `BYPASS`).
+
+The server holds `std.sync.Shared<std.sync.Mutex<GatewayState>>`; each pipeline transition runs
+under `with_mutex`, and the upstream HTTP call runs outside the lock so slow upstreams do not
+serialise unrelated routes.
+
+## HTTP layer
+
+`endpoints()` registers `/` (0), `/api/stats` (1), `/api/routes` (2), `POST /api/cache/clear` (3),
+`/api/health` (4), then wildcard `GET/POST/PUT/DELETE/PATCH /*rest` (5..9). RouterBuilder requires
+unique ids per registration (a duplicate-id `RouteConflict` makes the whole app fail to compile —
+which surfaces as 500 from `http.call`); the handler groups ids 5..9 into the proxy branch.
+
+- `GET /api/echo` (or `POST`) answers locally unless a configured route matches `/api/echo`, in
+  which case it goes through the pipeline (used by the demo config and the dashboard try-it panel).
+- `local://echo` upstream: `run_pipeline` skips `http.Client` and calls `echo_outcome(plan)`,
+  echoing `method`, forwarded `path`, `query` and `body` as JSON.
+- Real upstreams: `call_upstream` builds an `http.ClientRequest` (method, content-type, body bytes,
+  2 s connect / 5 s headers / 15 s total timeout, 4 MiB cap), `http.Client.execute`, converts
+  transport failures to `UpstreamOutcome{ok:false,status:502}` with `upstream_unreachable`.
+- `http_response` maps `OutResp` to `http.Response.text` with `X-Cache`, `X-Request-Id`,
+  `X-Route`, `X-Latency-Us`, optional `X-RateLimit-Remaining`/`Limit` and `Retry-After`.
+- `main` provides `http.Client.Reactor` with `allow_http: true, allow_private_ips: true` (the
+  fail-closed defaults reject plain `http://` and loopback) plus `tls.Disabled`.
+
+## Concurrency and single-flight
+
+- Engine tests cover the coalescing state machine deterministically: leader `begin` → second
+  request gets `Wait` → `poll_cache` still Wait while in flight → leader `finish` caches → waiter
+  `poll_cache` returns HIT. The HTTP layer polls with `WaitFlag.wait_timeout(1 ms)`.
+- `GatewayState.gc(now_ns, idle_ns)` evicts idle limiter keys and cancels stale flights.
 
 ## Benchmarks
 
-`bench_workflow` exercises JSON decode/encode on a two-item payload; `bench_percentiles` builds 4096 items and runs `plan` (sorting + percentile selection) each step, mixing `p50_ms` and `p95_ms` with `black_box`.
+`bloodapi bench N` drives `GatewayState.begin/finish` directly over a synthetic `/api/` route:
+64 keys cycling, one fixed HS256 JWT (`sub: bench`), 1,000,000 rps bucket, 60 s cache TTL,
+closed breaker, stub upstream `200` JSON body. Per-request latency is observed in a fresh
+`Histogram`. Output fields: `n`, `keys`, `elapsed_ns`, `elapsed_ms`, `req_per_s`, `p50_ns`,
+`p95_ns`, `p99_ns`, `cache_hits`, `cache_misses`, `cache_hit_ratio`, `requests`.
+`bench/baseline.py` mirrors the pipeline in Python. `bench/e2e.py` runs a real-socket comparison:
+Blood gateway → `bench/echo_server.py` upstream vs `bench/echo_server.js` (node:http), driven by
+`bench/loadgen.py`.
 
-## Dependencies
+## Configuration
 
-`bloodworks` core (Git, pinned rev) supplies `bloodworks.fits`. The desktop package additionally uses the sibling `ui` package with `allow_ffi: true` and the `blood_ui_live_relayout_cb` callback allowance.
+`GatewayConfig.decode` accepts either `{"secret": ..., "routes": [...]}` or a bare JSON array of
+routes. Unknown fields are ignored; missing fields take defaults (`require_exp: true`,
+cache 8 MiB / 4096 entries, limiter 4096 keys, breaker threshold 5, cooldown 5000 ms).
