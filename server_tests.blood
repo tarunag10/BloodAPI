@@ -181,3 +181,19 @@ test "ratelimit: shared wrapper serializes takes" {
     assert !sl.take("x", 1u64, t).allowed
     sl.close()
 }
+
+test "http: dashboard is a real dark UI polling stats" {
+    provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), Gateway(move api_test_config()) } {
+        let page: http.Response = http.call(.Get, "/")
+        assert page.status == 200u16
+        let html: str = std.text.from_utf8_lossy(page.body.as_bytes())
+        assert std.text.contains(html, "Blood<span>API</span>")
+        assert std.text.contains(html, "<canvas id=\"spark\"")
+        assert std.text.contains(html, "/api/stats")
+        assert std.text.contains(html, "/api/echo")
+        assert std.text.contains(html, "X-Cache")
+        assert std.text.contains(html, "X-RateLimit-Remaining")
+        assert !std.text.contains(html, "cdn.")
+        assert html.len() > 8000u64
+    }
+}

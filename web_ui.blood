@@ -1,5 +1,384 @@
 namespace blood_api
 
+/// Inline dark dashboard for BloodAPI: live stat cards (RPS, p50/p99, cache hit %, breaker states),
+/// per-route table, a rolling latency sparkline on <canvas>, and a "try it" panel that sends
+/// requests through the gateway and shows X-Cache / X-RateLimit-Remaining. Polls /api/stats once
+/// per second. Inline CSS/JS, no CDN, no build step.
 pub const INDEX_HTML: str = r###"<!doctype html>
-<html><head><meta charset="utf-8"><title>BloodAPI</title></head><body><h1>BloodAPI</h1></body></html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BloodAPI — gateway dashboard</title>
+<style>
+  :root { --bg:#0b0d10; --panel:#14171c; --panel2:#1b1f26; --line:#2a303a; --text:#e8ecf2; --muted:#8b95a5; --accent:#e05252; --accent2:#ff7a59; --ok:#4ec97a; --warn:#ffd166; --bad:#ff6b6b; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  code { font: 12.5px ui-monospace, SFMono-Regular, Menlo, monospace; }
+  header { position: sticky; top: 0; z-index: 5; background: rgba(11,13,16,.94); border-bottom: 1px solid var(--line); backdrop-filter: blur(6px); }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 18px; }
+  .head { display: flex; align-items: center; gap: 12px; padding: 14px 0; flex-wrap: wrap; }
+  .logo { font-weight: 700; letter-spacing: .2px; font-size: 18px; }
+  .logo span { color: var(--accent); }
+  .tag { color: var(--muted); font-size: 12px; }
+  .live { margin-left: auto; font-size: 12px; color: var(--muted); display: flex; gap: 8px; align-items: center; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); display: inline-block; box-shadow: 0 0 8px var(--ok); }
+  .dot.off { background: var(--bad); box-shadow: none; }
+  main { padding: 20px 0 60px; display: grid; gap: 16px; }
+  .cards { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 900px) { .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .card .k { color: var(--muted); font-size: 11.5px; text-transform: uppercase; letter-spacing: .7px; }
+  .card .v { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 2px; }
+  .card .sub { color: var(--muted); font-size: 12px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .panel h2 { margin: 0 0 10px; font-size: 13px; text-transform: uppercase; letter-spacing: .7px; color: var(--muted); font-weight: 600; }
+  .grid2 { display: grid; grid-template-columns: 1.15fr .85fr; gap: 16px; }
+  @media (max-width: 860px) { .grid2 { grid-template-columns: 1fr; } }
+  canvas { width: 100%; height: 150px; display: block; background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; }
+  .spark-meta { display: flex; gap: 14px; color: var(--muted); font-size: 12px; margin-top: 8px; flex-wrap: wrap; }
+  .spark-meta b { color: var(--text); font-variant-numeric: tabular-nums; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; color: var(--muted); font-weight: 600; font-size: 11.5px; text-transform: uppercase; letter-spacing: .5px; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  td { padding: 8px; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+  tr:last-child td { border-bottom: 0; }
+  .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; border: 1px solid var(--line); }
+  .pill.closed { color: var(--ok); border-color: rgba(78,201,122,.4); background: rgba(78,201,122,.08); }
+  .pill.open { color: var(--bad); border-color: rgba(255,107,107,.45); background: rgba(255,107,107,.1); }
+  .pill.half { color: var(--warn); border-color: rgba(255,209,102,.45); background: rgba(255,209,102,.08); }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  input, select, button, textarea { font: inherit; color: inherit; background: var(--panel2); border: 1px solid var(--line); border-radius: 9px; padding: 9px 11px; }
+  input:focus, select:focus, textarea:focus { outline: 2px solid rgba(224,82,82,.4); border-color: var(--accent); }
+  button { background: var(--accent); border-color: var(--accent); cursor: pointer; font-weight: 600; white-space: nowrap; }
+  button:hover { background: var(--accent2); border-color: var(--accent2); }
+  button.ghost { background: var(--panel2); border-color: var(--line); font-weight: 500; }
+  button.ghost:hover { border-color: var(--accent); }
+  .grow { flex: 1; min-width: 140px; }
+  .headers { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  .hchip { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px solid var(--line); background: var(--panel2); border-radius: 7px; padding: 5px 8px; }
+  .hchip b { color: var(--accent2); font-weight: 600; }
+  .hchip.hit b { color: var(--ok); }
+  .hchip.miss b { color: var(--warn); }
+  pre.out { background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 10px; margin: 10px 0 0; max-height: 200px; overflow: auto; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+  .muted { color: var(--muted); font-size: 12.5px; }
+  footer { color: var(--muted); font-size: 12px; border-top: 1px solid var(--line); padding: 14px 0; }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap head">
+    <div class="logo">Blood<span>API</span></div>
+    <div class="tag">HTTP edge gateway — routing · JWT auth · rate limit · cache + single-flight · breaker · metrics</div>
+    <div class="live"><span class="dot" id="dot"></span><span id="uptime">connecting…</span></div>
+  </div>
+</header>
+<div class="wrap">
+<main>
+  <section class="cards">
+    <div class="card"><div class="k">Requests / sec</div><div class="v" id="c-rps">–</div><div class="sub"><span id="c-req">0</span> total · <span id="c-up">–</span></div></div>
+    <div class="card"><div class="k">p50 latency</div><div class="v" id="c-p50">–</div><div class="sub">mean <span id="c-mean">–</span></div></div>
+    <div class="card"><div class="k">p99 latency</div><div class="v" id="c-p99">–</div><div class="sub">p95 <span id="c-p95">–</span> · max <span id="c-max">–</span></div></div>
+    <div class="card"><div class="k">Cache hit %</div><div class="v" id="c-hit">–</div><div class="sub"><span id="c-entries">0</span> entries · <span id="c-bytes">0 B</span></div></div>
+    <div class="card"><div class="k">Breaker states</div><div class="v" id="c-brk" style="font-size:17px;padding-top:6px">–</div><div class="sub"><span id="c-429">0</span> 429 · <span id="c-401">0</span> 401 · <span id="c-5xx">0</span> 5xx</div></div>
+  </section>
+
+  <div class="grid2">
+    <section class="panel">
+      <h2>Latency sparkline <span class="muted">(last 60 samples, µs)</span></h2>
+      <canvas id="spark" width="720" height="150"></canvas>
+      <div class="spark-meta">
+        <span>p50 <b id="sp-p50">–</b></span>
+        <span>p95 <b id="sp-p95">–</b></span>
+        <span>p99 <b id="sp-p99">–</b></span>
+        <span>rps <b id="sp-rps">–</b></span>
+        <span>flights in flight <b id="sp-flights">0</b></span>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>Try it — through the gateway</h2>
+      <div class="row">
+        <select id="try-method"><option>GET</option><option>POST</option><option>PUT</option><option>DELETE</option></select>
+        <input id="try-path" class="grow" value="/api/echo?x=1" autocomplete="off">
+        <button id="try-send" type="button">Send</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <input id="try-body" class="grow" value="hello" placeholder="request body" autocomplete="off">
+        <button id="try-clear" class="ghost" type="button">Clear cache</button>
+      </div>
+      <div class="muted" style="margin-top:8px">Hits <code>/api/echo</code> through the configured <code>/api/</code> route (rate limit, cache, headers). Send a GET twice to see MISS → HIT.</div>
+      <div class="headers" id="try-headers"></div>
+      <pre class="out" id="try-out">Send a request to see status, headers and body.</pre>
+    </section>
+  </div>
+
+  <section class="panel">
+    <h2>Routes</h2>
+    <table>
+      <thead><tr><th>Prefix</th><th>Upstream</th><th>Auth</th><th>Limit rps</th><th>Cache TTL</th><th>Breaker</th><th>Requests</th><th>Errors</th><th>Avg µs</th><th>Max µs</th></tr></thead>
+      <tbody id="routes"><tr><td colspan="10" class="muted">loading…</td></tr></tbody>
+    </table>
+  </section>
+
+  <section class="panel">
+    <h2>Breakers &amp; limiters</h2>
+    <table>
+      <thead><tr><th>Route</th><th>Breaker state</th><th>Failures</th><th>Successes</th><th>Transitions</th><th>Limiter keys</th><th>Allowed</th><th>Denied</th></tr></thead>
+      <tbody id="breakers"><tr><td colspan="8" class="muted">loading…</td></tr></tbody>
+    </table>
+  </section>
+</main>
+</div>
+<footer>
+  <div class="wrap">API: <code>GET /api/stats</code> · <code>GET /api/routes</code> · <code>GET /api/health</code> · <code>POST /api/cache/clear</code> · <code>POST /api/echo</code> — polls every 1 s</div>
+</footer>
+<script>
+const $ = (id) => document.getElementById(id);
+const hist = [];
+const histP99 = [];
+const MAX_POINTS = 60;
+
+function fmtUs(us) {
+  us = Number(us) || 0;
+  if (us < 1000) return us + ' µs';
+  return (us / 1000).toFixed(2) + ' ms';
+}
+function fmtBytes(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KiB';
+  return (n / (1024 * 1024)).toFixed(2) + ' MiB';
+}
+function fmtUptime(ms) {
+  ms = Number(ms) || 0;
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return s + 's';
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + 'm ' + (s % 60) + 's';
+  return Math.floor(m / 60) + 'h ' + (m % 60) + 'm';
+}
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text !== undefined && text !== null) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+
+function drawSpark() {
+  const cv = $('spark');
+  const ctx = cv.getContext('2d');
+  const W = cv.width, H = cv.height;
+  ctx.clearRect(0, 0, W, H);
+  const padL = 44, padR = 10, padT = 12, padB = 18;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  ctx.strokeStyle = '#2a303a';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let i = 0; i <= 3; i++) {
+    const y = padT + plotH * i / 3;
+    ctx.moveTo(padL, y); ctx.lineTo(W - padR, y);
+  }
+  ctx.stroke();
+  const all = hist.concat(histP99);
+  const maxV = Math.max(10, ...all);
+  ctx.fillStyle = '#8b95a5';
+  ctx.font = '10px system-ui, sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText(Math.round(maxV) + ' µs', padL - 6, padT + 4);
+  ctx.fillText('0', padL - 6, padT + plotH + 4);
+  if (hist.length === 0) {
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#8b95a5';
+    ctx.fillText('waiting for samples…', W / 2, H / 2);
+    return;
+  }
+  const n = hist.length;
+  const xAt = (i) => padL + (n === 1 ? plotW / 2 : plotW * i / (n - 1));
+  const yAt = (v) => padT + plotH - plotH * (Number(v) / maxV);
+  const line = (arr, color, width, fill) => {
+    ctx.beginPath();
+    for (let i = 0; i < arr.length; i++) {
+      const x = xAt(i), y = yAt(arr[i]);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.stroke();
+    if (fill) {
+      ctx.lineTo(xAt(arr.length - 1), padT + plotH);
+      ctx.lineTo(xAt(0), padT + plotH);
+      ctx.closePath();
+      ctx.fillStyle = fill;
+      ctx.fill();
+    }
+  };
+  line(histP99, 'rgba(255,122,89,.85)', 1.5, null);
+  line(hist, '#e05252', 2, 'rgba(224,82,82,.12)');
+  const lx = xAt(n - 1), ly = yAt(hist[n - 1]);
+  ctx.beginPath();
+  ctx.arc(lx, ly, 3, 0, Math.PI * 2);
+  ctx.fillStyle = '#ff7a59';
+  ctx.fill();
+}
+
+function renderRoutes(stats) {
+  const tb = $('routes');
+  tb.replaceChildren();
+  const cfg = stats.routes || [];
+  const m = stats.metrics || {};
+  const perRoute = {};
+  for (const r of (m.routes || [])) perRoute[r.route] = r;
+  if (!cfg.length) {
+    const tr = el('tr');
+    const td = el('td', 'no routes configured', 'muted');
+    td.colSpan = 10;
+    tr.appendChild(td);
+    tb.appendChild(tr);
+    return;
+  }
+  for (const r of cfg) {
+    const st = perRoute[r.prefix] || { count: 0, errors: 0, avg_us: 0, max_us: 0 };
+    const tr = el('tr');
+    tr.appendChild(el('td', r.prefix));
+    tr.appendChild(el('td', r.upstream));
+    tr.appendChild(el('td', r.auth ? 'required' : 'open'));
+    tr.appendChild(el('td', r.limit_rps ? r.limit_rps + '/s' : '—'));
+    tr.appendChild(el('td', r.cache_ttl_ms ? r.cache_ttl_ms + ' ms' : 'off'));
+    tr.appendChild(el('td', r.breaker ? 'on' : 'off'));
+    tr.appendChild(el('td', st.count));
+    tr.appendChild(el('td', st.errors));
+    tr.appendChild(el('td', st.avg_us));
+    tr.appendChild(el('td', st.max_us));
+    tb.appendChild(tr);
+  }
+}
+
+function renderBreakers(stats) {
+  const tb = $('breakers');
+  tb.replaceChildren();
+  const bs = stats.breakers || [];
+  const ls = stats.limiters || [];
+  const byRoute = {};
+  for (const l of ls) byRoute[l.route] = l;
+  for (const b of bs) {
+    const l = byRoute[b.route] || { keys: 0, allowed: 0, denied: 0 };
+    const tr = el('tr');
+    tr.appendChild(el('td', b.route));
+    const td = el('td');
+    const cls = b.state === 'closed' ? 'closed' : (b.state === 'half_open' ? 'half' : 'open');
+    td.appendChild(el('span', b.state, 'pill ' + cls));
+    tr.appendChild(td);
+    tr.appendChild(el('td', b.failures));
+    tr.appendChild(el('td', b.successes));
+    tr.appendChild(el('td', b.transitions));
+    tr.appendChild(el('td', l.keys));
+    tr.appendChild(el('td', l.allowed));
+    tr.appendChild(el('td', l.denied));
+    tb.appendChild(tr);
+  }
+  $('c-brk').textContent = bs.length ? bs.map((b) => b.state).join(' / ') : 'none';
+}
+
+async function refreshStats() {
+  try {
+    const res = await fetch('/api/stats', { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const s = await res.json();
+    $('dot').className = 'dot';
+    const m = s.metrics || {};
+    const c = s.cache || {};
+    $('c-rps').textContent = Number(m.rps || 0).toLocaleString();
+    $('c-req').textContent = Number(m.requests || 0).toLocaleString();
+    $('c-up').textContent = fmtUptime(s.uptime_ms || m.uptime_ms);
+    $('c-p50').textContent = fmtUs(m.p50_us);
+    $('c-mean').textContent = fmtUs(m.mean_us);
+    $('c-p99').textContent = fmtUs(m.p99_us);
+    $('c-p95').textContent = fmtUs(m.p95_us);
+    $('c-max').textContent = fmtUs(m.max_us);
+    $('c-hit').textContent = ((Number(c.hit_ratio_bp) || 0) / 100).toFixed(1) + '%';
+    $('c-entries').textContent = c.entries;
+    $('c-bytes').textContent = fmtBytes(c.bytes);
+    const st = m.status || {};
+    $('c-429').textContent = m.rate_limited || 0;
+    $('c-401').textContent = m.auth_failed || 0;
+    $('c-5xx').textContent = st['5xx'] || 0;
+    $('sp-p50').textContent = fmtUs(m.p50_us);
+    $('sp-p95').textContent = fmtUs(m.p95_us);
+    $('sp-p99').textContent = fmtUs(m.p99_us);
+    $('sp-rps').textContent = Number(m.rps || 0).toLocaleString();
+    $('sp-flights').textContent = (s.flights && s.flights.in_flight) || 0;
+    $('uptime').textContent = 'up ' + fmtUptime(s.uptime_ms || 0) + ' · ' + (m.requests || 0) + ' reqs';
+    if (Number(m.requests || 0) > 0) {
+      hist.push(Number(m.p50_us) || 0);
+      histP99.push(Number(m.p99_us) || 0);
+      if (hist.length > MAX_POINTS) { hist.shift(); histP99.shift(); }
+    }
+    drawSpark();
+    renderRoutes(s);
+    renderBreakers(s);
+  } catch (e) {
+    $('dot').className = 'dot off';
+    $('uptime').textContent = 'gateway unreachable';
+  }
+}
+
+function chip(label, value, cls) {
+  const d = document.createElement('span');
+  d.className = 'hchip' + (cls ? ' ' + cls : '');
+  const b = document.createElement('b');
+  b.textContent = value === null ? '—' : value;
+  d.appendChild(document.createTextNode(label + ' '));
+  d.appendChild(b);
+  return d;
+}
+
+async function tryRequest() {
+  const method = $('try-method').value;
+  const path = $('try-path').value.trim() || '/api/echo';
+  const body = $('try-body').value;
+  const headersEl = $('try-headers');
+  const out = $('try-out');
+  headersEl.replaceChildren();
+  out.textContent = 'sending…';
+  try {
+    const opts = { method, headers: {} };
+    if (method !== 'GET' && method !== 'HEAD') {
+      opts.headers['content-type'] = 'text/plain';
+      opts.body = body;
+    }
+    const res = await fetch(path, opts);
+    const text = await res.text();
+    headersEl.appendChild(chip('status', String(res.status), res.ok ? 'hit' : 'miss'));
+    const xc = res.headers.get('X-Cache');
+    headersEl.appendChild(chip('X-Cache', xc, xc === 'HIT' ? 'hit' : (xc === 'MISS' ? 'miss' : '')));
+    headersEl.appendChild(chip('X-RateLimit-Remaining', res.headers.get('X-RateLimit-Remaining')));
+    headersEl.appendChild(chip('X-RateLimit-Limit', res.headers.get('X-RateLimit-Limit')));
+    headersEl.appendChild(chip('Retry-After', res.headers.get('Retry-After')));
+    headersEl.appendChild(chip('X-Request-Id', res.headers.get('X-Request-Id')));
+    headersEl.appendChild(chip('X-Route', res.headers.get('X-Route')));
+    headersEl.appendChild(chip('X-Latency-Us', res.headers.get('X-Latency-Us')));
+    let pretty = text;
+    try { pretty = JSON.stringify(JSON.parse(text), null, 2); } catch (e) {}
+    out.textContent = pretty;
+    refreshStats();
+  } catch (e) {
+    out.textContent = 'request failed: ' + e;
+  }
+}
+
+$('try-send').addEventListener('click', tryRequest);
+$('try-clear').addEventListener('click', async () => {
+  try {
+    const res = await fetch('/api/cache/clear', { method: 'POST' });
+    const t = await res.text();
+    $('try-out').textContent = 'cache clear: HTTP ' + res.status + ' ' + t;
+    refreshStats();
+  } catch (e) { $('try-out').textContent = 'clear failed: ' + e; }
+});
+
+refreshStats();
+setInterval(refreshStats, 1000);
+</script>
+</body>
+</html>
 "###
