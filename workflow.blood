@@ -1,13 +1,16 @@
 namespace blood_api
+
 @derive(std.Json, Copy)
 pub struct Item {
     pub status: u64
     pub latency_ms: u64
 }
+
 @derive(std.Json)
 pub struct Request {
     pub items: Vec<Item>
 }
+
 @derive(std.Json)
 pub struct Response {
     pub ok: bool
@@ -15,32 +18,109 @@ pub struct Response {
     pub success: u64
     pub errors: u64
     pub total_ms: u64
+    pub samples: u64
+    pub info_1xx: u64
+    pub redirect_3xx: u64
+    pub client_error_4xx: u64
+    pub server_error_5xx: u64
+    pub min_ms: u64
+    pub max_ms: u64
+    pub avg_ms: u64
+    pub error_rate_pct: u64
+    pub p50_ms: u64
+    pub p95_ms: u64
 }
-priv fn bad(message: str) -> Response { Response { ok: false, error: message.clone(), success: 0, errors: 0, total_ms: 0 } }
+
+pub const MAX_ITEMS: u64 = 4096
+pub const MAX_INPUT_BYTES: u64 = 1048576
+
+priv fn bad(message: str) -> Response {
+    Response { ok: false, error: message.clone(), success: 0, errors: 0, total_ms: 0, samples: 0, info_1xx: 0, redirect_3xx: 0, client_error_4xx: 0, server_error_5xx: 0, min_ms: 0, max_ms: 0, avg_ms: 0, error_rate_pct: 0, p50_ms: 0, p95_ms: 0 }
+}
+
+priv fn nearest_rank(sorted: Vec<u64>, pct: u64) -> u64 {
+    let n = sorted.len()
+    if n == 0 { return 0 }
+    let rank = (pct * n + 99) / 100
+    if rank == 0 { return 0 }
+    sorted[rank - 1]
+}
+
 pub fn plan(req: Request) -> Response {
-    if !bloodworks.fits(req.items.len(), 0, 4096) { return bad("item limit") }
+    let n = req.items.len()
+    if !bloodworks.fits(n, 0, MAX_ITEMS) { return bad("item limit") }
     let success: u64 = 0
     let errors: u64 = 0
     let total_ms: u64 = 0
-    for i in 0..req.items.len() {
+    let samples: u64 = 0
+    let info_1xx: u64 = 0
+    let redirect_3xx: u64 = 0
+    let client_error_4xx: u64 = 0
+    let server_error_5xx: u64 = 0
+    let min_ms: u64 = std.u64.MAX
+    let max_ms: u64 = 0
+    let latencies: Vec<u64> = []
+    for i in 0..n {
         let e = req.items[i]
         if e.status < 100 || e.status > 599 { return bad("invalid HTTP status") }
         if !bloodworks.fits(total_ms, e.latency_ms, std.u64.MAX) { return bad("latency overflow") }
         total_ms += e.latency_ms
+        latencies.push(e.latency_ms)
+        samples += 1
+        if e.latency_ms < min_ms { min_ms = e.latency_ms }
+        if e.latency_ms > max_ms { max_ms = e.latency_ms }
+        if e.status < 200 { info_1xx += 1 }
         if e.status >= 200 && e.status < 300 { success += 1 }
+        if e.status >= 300 && e.status < 400 { redirect_3xx += 1 }
+        if e.status >= 400 && e.status < 500 { client_error_4xx += 1 }
+        if e.status >= 500 { server_error_5xx += 1 }
         if e.status >= 400 { errors += 1 }
     }
-    Response { ok: true, error: "", success, errors, total_ms }
+    let avg_ms: u64 = 0
+    let error_rate_pct: u64 = 0
+    let p50_ms: u64 = 0
+    let p95_ms: u64 = 0
+    if n > 0 {
+        let base = total_ms / n
+        let rem = total_ms % n
+        if rem * 2 >= n { avg_ms = base + 1 } else { avg_ms = base }
+        error_rate_pct = (errors * 100 + n / 2) / n
+        latencies.sort()
+        p50_ms = nearest_rank(latencies, 50)
+        p95_ms = nearest_rank(latencies, 95)
+    } else {
+        min_ms = 0
+    }
+    Response { ok: true, error: "", success, errors, total_ms, samples, info_1xx, redirect_3xx, client_error_4xx, server_error_5xx, min_ms, max_ms, avg_ms, error_rate_pct, p50_ms, p95_ms }
 }
+
 pub fn process_json(text: str) -> str fails { std.json.Bad } {
+    if text.len() > MAX_INPUT_BYTES { return std.json.encode(bad("input too large")) }
     let req = std.json.decode<Request>(text)?
     std.json.encode(plan(req))
 }
+
 pub fn bench_workflow(mut b: std.perf.Bencher) -> u64 {
     let count: u64 = 0
     while b.step() {
         let result = process_json("{\"items\":[{\"status\":200,\"latency_ms\":7},{\"status\":503,\"latency_ms\":9}]}") ?? ""
         count = count.wrapping_add(result.len().black_box())
+    }
+    count
+}
+
+pub fn bench_percentiles(mut b: std.perf.Bencher) -> u64 {
+    let count: u64 = 0
+    let items: Vec<Item> = []
+    for i in 0..4096 {
+        let s = 200 + (i % 5) * 100
+        let lat = (i * 37 + 11) % 1009
+        items.push(Item { status: s, latency_ms: lat })
+    }
+    while b.step() {
+        let result = plan(Request { items: items.clone() })
+        let mixed = result.p50_ms.black_box() ^ result.p95_ms.black_box()
+        count = count.wrapping_add(mixed)
     }
     count
 }

@@ -1,0 +1,31 @@
+namespace blood_api
+
+test "score bps handles empty and exact" {
+    assert score_bps(0, 0) == 0
+    assert score_bps(10, 9) == 9000
+    assert score_bps(10, 10) == 10000
+    assert score_bps(4, 0) == 0
+}
+
+test "score bps rounds to nearest basis point" {
+    assert score_bps(3, 2) == 6667
+    assert score_bps(100, 95) == 9500
+    assert score_bps(6, 1) == 1667
+    assert score_bps(16, 15) == 9375
+}
+
+test "threshold boundary" {
+    assert threshold_ok(9000) == true
+    assert threshold_ok(9001) == true
+    assert threshold_ok(8999) == false
+}
+
+test "responses_equal compares all fields" {
+    let a = Response { ok: true, error: "", success: 1, errors: 1, total_ms: 16, samples: 2, info_1xx: 0, redirect_3xx: 0, client_error_4xx: 0, server_error_5xx: 1, min_ms: 7, max_ms: 9, avg_ms: 8, error_rate_pct: 50, p50_ms: 7, p95_ms: 9 }
+    let b = Response { ok: true, error: "", success: 1, errors: 1, total_ms: 16, samples: 2, info_1xx: 0, redirect_3xx: 0, client_error_4xx: 0, server_error_5xx: 1, min_ms: 7, max_ms: 9, avg_ms: 8, error_rate_pct: 50, p50_ms: 7, p95_ms: 9 }
+    assert responses_equal(a, b) == true
+    let c = Response { ok: true, error: "", success: 1, errors: 1, total_ms: 16, samples: 2, info_1xx: 0, redirect_3xx: 0, client_error_4xx: 0, server_error_5xx: 1, min_ms: 7, max_ms: 9, avg_ms: 8, error_rate_pct: 50, p50_ms: 7, p95_ms: 10 }
+    assert responses_equal(a, c) == false
+    let d = Response { ok: false, error: "invalid HTTP status", success: 0, errors: 0, total_ms: 0, samples: 0, info_1xx: 0, redirect_3xx: 0, client_error_4xx: 0, server_error_5xx: 0, min_ms: 0, max_ms: 0, avg_ms: 0, error_rate_pct: 0, p50_ms: 0, p95_ms: 0 }
+    assert responses_equal(a, d) == false
+}

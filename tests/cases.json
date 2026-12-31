@@ -1,5 +1,6 @@
 [
   {
+    "name": "two mixed responses",
     "input": {
       "items": [
         {
@@ -17,10 +18,22 @@
       "error": "",
       "success": 1,
       "errors": 1,
-      "total_ms": 16
+      "total_ms": 16,
+      "samples": 2,
+      "info_1xx": 0,
+      "redirect_3xx": 0,
+      "client_error_4xx": 0,
+      "server_error_5xx": 1,
+      "min_ms": 7,
+      "max_ms": 9,
+      "avg_ms": 8,
+      "error_rate_pct": 50,
+      "p50_ms": 7,
+      "p95_ms": 9
     }
   },
   {
+    "name": "invalid status 700",
     "input": {
       "items": [
         {
@@ -34,10 +47,22 @@
       "error": "invalid HTTP status",
       "success": 0,
       "errors": 0,
-      "total_ms": 0
+      "total_ms": 0,
+      "samples": 0,
+      "info_1xx": 0,
+      "redirect_3xx": 0,
+      "client_error_4xx": 0,
+      "server_error_5xx": 0,
+      "min_ms": 0,
+      "max_ms": 0,
+      "avg_ms": 0,
+      "error_rate_pct": 0,
+      "p50_ms": 0,
+      "p95_ms": 0
     }
   },
   {
+    "name": "empty items",
     "input": {
       "items": []
     },
@@ -46,7 +71,497 @@
       "error": "",
       "success": 0,
       "errors": 0,
-      "total_ms": 0
+      "total_ms": 0,
+      "samples": 0,
+      "info_1xx": 0,
+      "redirect_3xx": 0,
+      "client_error_4xx": 0,
+      "server_error_5xx": 0,
+      "min_ms": 0,
+      "max_ms": 0,
+      "avg_ms": 0,
+      "error_rate_pct": 0,
+      "p50_ms": 0,
+      "p95_ms": 0
+    }
+  },
+  {
+    "name": "status class census",
+    "input": {
+      "items": [
+        {
+          "status": 100,
+          "latency_ms": 1
+        },
+        {
+          "status": 199,
+          "latency_ms": 1
+        },
+        {
+          "status": 200,
+          "latency_ms": 1
+        },
+        {
+          "status": 204,
+          "latency_ms": 1
+        },
+        {
+          "status": 301,
+          "latency_ms": 1
+        },
+        {
+          "status": 304,
+          "latency_ms": 1
+        },
+        {
+          "status": 400,
+          "latency_ms": 1
+        },
+        {
+          "status": 404,
+          "latency_ms": 1
+        },
+        {
+          "status": 500,
+          "latency_ms": 1
+        },
+        {
+          "status": 503,
+          "latency_ms": 1
+        },
+        {
+          "status": 599,
+          "latency_ms": 1
+        }
+      ]
+    },
+    "expected": {
+      "ok": true,
+      "error": "",
+      "success": 2,
+      "errors": 5,
+      "total_ms": 11,
+      "samples": 11,
+      "info_1xx": 2,
+      "redirect_3xx": 2,
+      "client_error_4xx": 2,
+      "server_error_5xx": 3,
+      "min_ms": 1,
+      "max_ms": 1,
+      "avg_ms": 1,
+      "error_rate_pct": 45,
+      "p50_ms": 1,
+      "p95_ms": 1
+    }
+  },
+  {
+    "name": "status 99 rejected",
+    "input": {
+      "items": [
+        {
+          "status": 99,
+          "latency_ms": 1
+        }
+      ]
+    },
+    "expected": {
+      "ok": false,
+      "error": "invalid HTTP status",
+      "success": 0,
+      "errors": 0,
+      "total_ms": 0,
+      "samples": 0,
+      "info_1xx": 0,
+      "redirect_3xx": 0,
+      "client_error_4xx": 0,
+      "server_error_5xx": 0,
+      "min_ms": 0,
+      "max_ms": 0,
+      "avg_ms": 0,
+      "error_rate_pct": 0,
+      "p50_ms": 0,
+      "p95_ms": 0
+    }
+  },
+  {
+    "name": "status 600 rejected",
+    "input": {
+      "items": [
+        {
+          "status": 600,
+          "latency_ms": 1
+        }
+      ]
+    },
+    "expected": {
+      "ok": false,
+      "error": "invalid HTTP status",
+      "success": 0,
+      "errors": 0,
+      "total_ms": 0,
+      "samples": 0,
+      "info_1xx": 0,
+      "redirect_3xx": 0,
+      "client_error_4xx": 0,
+      "server_error_5xx": 0,
+      "min_ms": 0,
+      "max_ms": 0,
+      "avg_ms": 0,
+      "error_rate_pct": 0,
+      "p50_ms": 0,
+      "p95_ms": 0
+    }
+  },
+  {
+    "name": "informational and redirect",
+    "input": {
+      "items": [
+        {
+          "status": 102,
+          "latency_ms": 3
+        },
+        {
+          "status": 301,
+          "latency_ms": 4
+        }
+      ]
+    },
+    "expected": {
+      "ok": true,
+      "error": "",
+      "success": 0,
+      "errors": 0,
+      "total_ms": 7,
+      "samples": 2,
+      "info_1xx": 1,
+      "redirect_3xx": 1,
+      "client_error_4xx": 0,
+      "server_error_5xx": 0,
+      "min_ms": 3,
+      "max_ms": 4,
+      "avg_ms": 4,
+      "error_rate_pct": 0,
+      "p50_ms": 3,
+      "p95_ms": 4
+    }
+  },
+  {
+    "name": "client and server errors",
+    "input": {
+      "items": [
+        {
+          "status": 404,
+          "latency_ms": 5
+        },
+        {
+          "status": 500,
+          "latency_ms": 6
+        },
+        {
+          "status": 503,
+          "latency_ms": 7
+        }
+      ]
+    },
+    "expected": {
+      "ok": true,
+      "error": "",
+      "success": 0,
+      "errors": 3,
+      "total_ms": 18,
+      "samples": 3,
+      "info_1xx": 0,
+      "redirect_3xx": 0,
+      "client_error_4xx": 1,
+      "server_error_5xx": 2,
+      "min_ms": 5,
+      "max_ms": 7,
+      "avg_ms": 6,
+      "error_rate_pct": 100,
+      "p50_ms": 6,
+      "p95_ms": 7
+    }
+  },
+  {
+    "name": "error rate rounding",
+    "input": {
+      "items": [
+        {
+          "status": 400,
+          "latency_ms": 1
+        },
+        {
+          "status": 404,
+          "latency_ms": 1
+        },
+        {
+          "status": 200,
+          "latency_ms": 1
+        }
+      ]
+    },
+    "expected": {
+      "ok": true,
+      "error": "",
+      "success": 1,
+      "errors": 2,
+      "total_ms": 3,
+      "samples": 3,
+      "info_1xx": 0,
+      "redirect_3xx": 0,
+      "client_error_4xx": 2,
+      "server_error_5xx": 0,
+      "min_ms": 1,
+      "max_ms": 1,
+      "avg_ms": 1,
+      "error_rate_pct": 67,
+      "p50_ms": 1,
+      "p95_ms": 1
+    }
+  },
+  {
+    "name": "average rounding half up",
+    "input": {
+      "items": [
+        {
+          "status": 200,
+          "latency_ms": 2
+        },
+        {
+          "status": 200,
+          "latency_ms": 3
+        }
+      ]
+    },
+    "expected": {
+      "ok": true,
+      "error": "",
+      "success": 2,
+      "errors": 0,
+      "total_ms": 5,
+      "samples": 2,
+      "info_1xx": 0,
+      "redirect_3xx": 0,
+      "client_error_4xx": 0,
+      "server_error_5xx": 0,
+      "min_ms": 2,
+      "max_ms": 3,
+      "avg_ms": 3,
+      "error_rate_pct": 0,
+      "p50_ms": 2,
+      "p95_ms": 3
+    }
+  },
+  {
+    "name": "p50 p95 unsorted",
+    "input": {
+      "items": [
+        {
+          "status": 200,
+          "latency_ms": 40
+        },
+        {
+          "status": 200,
+          "latency_ms": 10
+        },
+        {
+          "status": 200,
+          "latency_ms": 30
+        },
+        {
+          "status": 200,
+          "latency_ms": 20
+        },
+        {
+          "status": 200,
+          "latency_ms": 50
+        }
+      ]
+    },
+    "expected": {
+      "ok": true,
+      "error": "",
+      "success": 5,
+      "errors": 0,
+      "total_ms": 150,
+      "samples": 5,
+      "info_1xx": 0,
+      "redirect_3xx": 0,
+      "client_error_4xx": 0,
+      "server_error_5xx": 0,
+      "min_ms": 10,
+      "max_ms": 50,
+      "avg_ms": 30,
+      "error_rate_pct": 0,
+      "p50_ms": 30,
+      "p95_ms": 50
+    }
+  },
+  {
+    "name": "p95 nearest rank 20 samples",
+    "input": {
+      "items": [
+        {
+          "status": 200,
+          "latency_ms": 20
+        },
+        {
+          "status": 200,
+          "latency_ms": 19
+        },
+        {
+          "status": 200,
+          "latency_ms": 18
+        },
+        {
+          "status": 200,
+          "latency_ms": 17
+        },
+        {
+          "status": 200,
+          "latency_ms": 16
+        },
+        {
+          "status": 200,
+          "latency_ms": 15
+        },
+        {
+          "status": 200,
+          "latency_ms": 14
+        },
+        {
+          "status": 200,
+          "latency_ms": 13
+        },
+        {
+          "status": 200,
+          "latency_ms": 12
+        },
+        {
+          "status": 200,
+          "latency_ms": 11
+        },
+        {
+          "status": 200,
+          "latency_ms": 10
+        },
+        {
+          "status": 200,
+          "latency_ms": 9
+        },
+        {
+          "status": 200,
+          "latency_ms": 8
+        },
+        {
+          "status": 200,
+          "latency_ms": 7
+        },
+        {
+          "status": 200,
+          "latency_ms": 6
+        },
+        {
+          "status": 200,
+          "latency_ms": 5
+        },
+        {
+          "status": 200,
+          "latency_ms": 4
+        },
+        {
+          "status": 200,
+          "latency_ms": 3
+        },
+        {
+          "status": 200,
+          "latency_ms": 2
+        },
+        {
+          "status": 200,
+          "latency_ms": 1
+        }
+      ]
+    },
+    "expected": {
+      "ok": true,
+      "error": "",
+      "success": 20,
+      "errors": 0,
+      "total_ms": 210,
+      "samples": 20,
+      "info_1xx": 0,
+      "redirect_3xx": 0,
+      "client_error_4xx": 0,
+      "server_error_5xx": 0,
+      "min_ms": 1,
+      "max_ms": 20,
+      "avg_ms": 11,
+      "error_rate_pct": 0,
+      "p50_ms": 10,
+      "p95_ms": 19
+    }
+  },
+  {
+    "name": "latency overflow",
+    "input": {
+      "items": [
+        {
+          "status": 200,
+          "latency_ms": 18446744073709551615
+        },
+        {
+          "status": 200,
+          "latency_ms": 1
+        }
+      ]
+    },
+    "expected": {
+      "ok": false,
+      "error": "latency overflow",
+      "success": 0,
+      "errors": 0,
+      "total_ms": 0,
+      "samples": 0,
+      "info_1xx": 0,
+      "redirect_3xx": 0,
+      "client_error_4xx": 0,
+      "server_error_5xx": 0,
+      "min_ms": 0,
+      "max_ms": 0,
+      "avg_ms": 0,
+      "error_rate_pct": 0,
+      "p50_ms": 0,
+      "p95_ms": 0
+    }
+  },
+  {
+    "name": "zero latency single item",
+    "input": {
+      "items": [
+        {
+          "status": 204,
+          "latency_ms": 0
+        }
+      ]
+    },
+    "expected": {
+      "ok": true,
+      "error": "",
+      "success": 1,
+      "errors": 0,
+      "total_ms": 0,
+      "samples": 1,
+      "info_1xx": 0,
+      "redirect_3xx": 0,
+      "client_error_4xx": 0,
+      "server_error_5xx": 0,
+      "min_ms": 0,
+      "max_ms": 0,
+      "avg_ms": 0,
+      "error_rate_pct": 0,
+      "p50_ms": 0,
+      "p95_ms": 0
     }
   }
 ]

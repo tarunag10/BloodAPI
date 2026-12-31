@@ -8,6 +8,17 @@ test "workflow case 1" {
     assert result.success == 1
     assert result.errors == 1
     assert result.total_ms == 16
+    assert result.samples == 2
+    assert result.info_1xx == 0
+    assert result.redirect_3xx == 0
+    assert result.client_error_4xx == 0
+    assert result.server_error_5xx == 1
+    assert result.min_ms == 7
+    assert result.max_ms == 9
+    assert result.avg_ms == 8
+    assert result.error_rate_pct == 50
+    assert result.p50_ms == 7
+    assert result.p95_ms == 9
 }
 
 test "workflow case 2" {
@@ -18,6 +29,9 @@ test "workflow case 2" {
     assert result.success == 0
     assert result.errors == 0
     assert result.total_ms == 0
+    assert result.samples == 0
+    assert result.p50_ms == 0
+    assert result.p95_ms == 0
 }
 
 test "workflow case 3" {
@@ -28,4 +42,172 @@ test "workflow case 3" {
     assert result.success == 0
     assert result.errors == 0
     assert result.total_ms == 0
+}
+
+test "status class classification" {
+    let items: Vec<Item> = []
+    items.push(Item { status: 100, latency_ms: 1 })
+    items.push(Item { status: 199, latency_ms: 1 })
+    items.push(Item { status: 200, latency_ms: 1 })
+    items.push(Item { status: 204, latency_ms: 1 })
+    items.push(Item { status: 301, latency_ms: 1 })
+    items.push(Item { status: 304, latency_ms: 1 })
+    items.push(Item { status: 400, latency_ms: 1 })
+    items.push(Item { status: 404, latency_ms: 1 })
+    items.push(Item { status: 500, latency_ms: 1 })
+    items.push(Item { status: 503, latency_ms: 1 })
+    items.push(Item { status: 599, latency_ms: 1 })
+    let r = plan(Request { items })
+    assert r.ok == true
+    assert r.samples == 11
+    assert r.info_1xx == 2
+    assert r.success == 2
+    assert r.redirect_3xx == 2
+    assert r.client_error_4xx == 2
+    assert r.server_error_5xx == 3
+    assert r.errors == 5
+    assert r.total_ms == 11
+    assert r.avg_ms == 1
+    assert r.error_rate_pct == 45
+    assert r.p50_ms == 1
+    assert r.p95_ms == 1
+}
+
+test "4096 items accepted" {
+    let items: Vec<Item> = []
+    for i in 0..4096 {
+        items.push(Item { status: 200 + (i % 2), latency_ms: 1 })
+    }
+    let r = plan(Request { items })
+    assert r.ok == true
+    assert r.error == ""
+    assert r.samples == 4096
+    assert r.success == 4096
+    assert r.total_ms == 4096
+    assert r.avg_ms == 1
+    assert r.p50_ms == 1
+    assert r.p95_ms == 1
+    assert r.error_rate_pct == 0
+}
+
+test "4097 items rejected" {
+    let items: Vec<Item> = []
+    for i in 0..4097 {
+        items.push(Item { status: 200 + (i % 2), latency_ms: 1 })
+    }
+    let r = plan(Request { items })
+    assert r.ok == false
+    assert r.error == "item limit"
+    assert r.samples == 0
+    assert r.total_ms == 0
+}
+
+test "empty items summary is zero" {
+    let r = plan(Request { items: [] })
+    assert r.ok == true
+    assert r.samples == 0
+    assert r.min_ms == 0
+    assert r.max_ms == 0
+    assert r.avg_ms == 0
+    assert r.p50_ms == 0
+    assert r.p95_ms == 0
+    assert r.error_rate_pct == 0
+}
+
+test "status 99 rejected" {
+    let items: Vec<Item> = []
+    items.push(Item { status: 99, latency_ms: 1 })
+    let r = plan(Request { items })
+    assert r.ok == false
+    assert r.error == "invalid HTTP status"
+}
+
+test "status 600 rejected" {
+    let items: Vec<Item> = []
+    items.push(Item { status: 600, latency_ms: 1 })
+    let r = plan(Request { items })
+    assert r.ok == false
+    assert r.error == "invalid HTTP status"
+}
+
+test "latency overflow near u64 max rejected" {
+    let items: Vec<Item> = []
+    items.push(Item { status: 200, latency_ms: std.u64.MAX })
+    items.push(Item { status: 200, latency_ms: 1 })
+    let r = plan(Request { items })
+    assert r.ok == false
+    assert r.error == "latency overflow"
+    assert r.total_ms == 0
+}
+
+test "p50 and p95 on unsorted input" {
+    let items: Vec<Item> = []
+    items.push(Item { status: 200, latency_ms: 40 })
+    items.push(Item { status: 200, latency_ms: 10 })
+    items.push(Item { status: 200, latency_ms: 30 })
+    items.push(Item { status: 200, latency_ms: 20 })
+    items.push(Item { status: 200, latency_ms: 50 })
+    let r = plan(Request { items })
+    assert r.min_ms == 10
+    assert r.max_ms == 50
+    assert r.total_ms == 150
+    assert r.avg_ms == 30
+    assert r.p50_ms == 30
+    assert r.p95_ms == 50
+}
+
+test "p50 and p95 nearest rank for 20 samples" {
+    let items: Vec<Item> = []
+    for i in 0..20 {
+        items.push(Item { status: 200, latency_ms: 20 - i })
+    }
+    let r = plan(Request { items })
+    assert r.min_ms == 1
+    assert r.max_ms == 20
+    assert r.total_ms == 210
+    assert r.avg_ms == 11
+    assert r.p50_ms == 10
+    assert r.p95_ms == 19
+}
+
+test "deterministic output for same input" {
+    let input = "{\"items\":[{\"status\":301,\"latency_ms\":4},{\"status\":500,\"latency_ms\":12},{\"status\":102,\"latency_ms\":3}]}"
+    let a = process_json(input)?
+    let b = process_json(input)?
+    assert a == b
+    let first = std.json.decode<Response>(a)?
+    assert first.redirect_3xx == 1
+    assert first.server_error_5xx == 1
+    assert first.info_1xx == 1
+    assert first.total_ms == 19
+}
+
+test "error rate rounds to nearest integer" {
+    let items: Vec<Item> = []
+    items.push(Item { status: 400, latency_ms: 1 })
+    items.push(Item { status: 404, latency_ms: 1 })
+    items.push(Item { status: 200, latency_ms: 1 })
+    let r = plan(Request { items })
+    assert r.errors == 2
+    assert r.samples == 3
+    assert r.error_rate_pct == 67
+    let more: Vec<Item> = []
+    for i in 0..5 {
+        more.push(Item { status: 200 + (i % 2), latency_ms: 1 })
+    }
+    more.push(Item { status: 500, latency_ms: 1 })
+    let s = plan(Request { items: more })
+    assert s.errors == 1
+    assert s.samples == 6
+    assert s.error_rate_pct == 17
+}
+
+test "average latency rounds half up" {
+    let items: Vec<Item> = []
+    items.push(Item { status: 200, latency_ms: 2 })
+    items.push(Item { status: 200, latency_ms: 3 })
+    let r = plan(Request { items })
+    assert r.total_ms == 5
+    assert r.avg_ms == 3
+    assert r.error_rate_pct == 0
 }
