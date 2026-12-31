@@ -1,0 +1,362 @@
+namespace blood_api
+
+// Latency histogram with fixed log-linear buckets (1 us steps below 512 us, four sub-buckets
+// per doubling above), per-route counters and a JSON snapshot.
+
+priv const HIST_LINEAR: u64 = 512u64;
+priv const HIST_BUCKETS: u64 = 768u64;
+
+pub struct Histogram {
+    counts: Vec<u64>,
+    total: u64,
+    sum_ns: u64,
+    min_ns: u64,
+    max_ns: u64,
+}
+
+pub fn Histogram.new() -> Histogram {
+    let counts: Vec<u64> = Vec.with_capacity<u64>(HIST_BUCKETS)
+    for _ in 0..HIST_BUCKETS { counts.push(0u64) }
+    Histogram { counts, total: 0u64, sum_ns: 0u64, min_ns: std.u64.MAX, max_ns: 0u64 }
+}
+
+/// Bucket index for `ns` nanoseconds: microseconds below 512 use one bucket per microsecond,
+/// larger values use four log2 sub-buckets per octave.
+pub fn hist_bucket(ns: u64) -> u64 {
+    let us: u64 = ns / 1000u64
+    if us < HIST_LINEAR { return us }
+    let k: u64 = 63u64 - std.u64.leading_zeros(us)
+    let kc: u64 = if k > 53u64 { 53u64 } else { k }
+    let sub: u64 = (us >> (kc - 2u64)) & 3u64
+    HIST_LINEAR + (kc - 9u64) * 4u64 + sub
+}
+
+/// Upper bound (in ns) of a bucket's latency range; the percentile estimate reports this.
+pub fn hist_bucket_upper_ns(idx: u64) -> u64 {
+    if idx >= HIST_BUCKETS { return 0u64 }
+    if idx < HIST_LINEAR { return (idx + 1u64) * 1000u64 }
+    let t: u64 = idx - HIST_LINEAR
+    let oct: u64 = t / 4u64 + 9u64
+    if oct > 53u64 { return std.u64.MAX }
+    let sub: u64 = t % 4u64
+    let base_us: u64 = 1u64 << oct
+    let step_us: u64 = base_us >> 2u64
+    let upper_us: u64 = base_us + (sub + 1u64) * step_us
+    upper_us * 1000u64
+}
+
+pub fn Histogram.observe(mut h: Histogram, ns: u64) {
+    let idx: u64 = hist_bucket(ns)
+    if idx < HIST_BUCKETS { h.counts[idx] = h.counts[idx] + 1u64 }
+    h.total = h.total + 1u64
+    h.sum_ns = h.sum_ns + ns
+    if ns < h.min_ns { h.min_ns = ns }
+    if ns > h.max_ns { h.max_ns = ns }
+}
+
+pub fn Histogram.count(h: Histogram) -> u64 {
+    h.total
+}
+
+/// Nearest-rank percentile estimate in nanoseconds, answered as the upper bound of the
+/// bucket that contains the rank. `p` is clamped to 1..=100; returns 0 with no observations.
+pub fn Histogram.percentile_ns(h: Histogram, p: u64) -> u64 {
+    if h.total == 0u64 { return 0u64 }
+    let pc: u64 = if p < 1u64 { 1u64 } else if p > 100u64 { 100u64 } else { p }
+    let rank: u64 = (pc * h.total + 99u64) / 100u64
+    let cum: u64 = 0u64
+    for i in 0..HIST_BUCKETS {
+        cum = cum + h.counts[i]
+        if cum >= rank { return hist_bucket_upper_ns(i) }
+    }
+    h.max_ns
+}
+
+pub fn Histogram.mean_ns(h: Histogram) -> u64 {
+    if h.total == 0u64 { return 0u64 }
+    h.sum_ns / h.total
+}
+
+pub fn Histogram.max_ns(h: Histogram) -> u64 {
+    h.max_ns
+}
+
+pub fn Histogram.min_ns(h: Histogram) -> u64 {
+    if h.total == 0u64 { 0u64 } else { h.min_ns }
+}
+
+/// Per-route request counters.
+@derive(Copy)
+pub struct RouteStat {
+    pub count: u64,
+    pub errors: u64,
+    pub sum_ns: u64,
+    pub max_ns: u64,
+}
+
+pub struct Metrics {
+    latency: Histogram,
+    routes: std.Map<str, RouteStat>,
+    start_ns: u64,
+    total: u64,
+    ok_2xx: u64,
+    client_4xx: u64,
+    server_5xx: u64,
+    cache_hits: u64,
+    rate_limited: u64,
+    auth_failed: u64,
+    breaker_open: u64,
+    upstream_errors: u64,
+    bytes_out: u64,
+}
+
+pub fn Metrics.new(start_ns: u64) -> Metrics {
+    Metrics {
+        latency: Histogram.new(),
+        routes: std.Map.with_capacity<str, RouteStat>(16u64),
+        start_ns,
+        total: 0u64,
+        ok_2xx: 0u64,
+        client_4xx: 0u64,
+        server_5xx: 0u64,
+        cache_hits: 0u64,
+        rate_limited: 0u64,
+        auth_failed: 0u64,
+        breaker_open: 0u64,
+        upstream_errors: 0u64,
+        bytes_out: 0u64,
+    }
+}
+
+/// Records one completed request for `route` with its status, end-to-end latency and body size.
+pub fn Metrics.record(mut m: Metrics, route: str, status: u16, latency_ns: u64, bytes: u64) {
+    m.total = m.total + 1u64
+    m.latency.observe(latency_ns)
+    m.bytes_out = m.bytes_out + bytes
+    if status >= 200u16 && status < 300u16 { m.ok_2xx = m.ok_2xx + 1u64 }
+    else if status >= 400u16 && status < 500u16 { m.client_4xx = m.client_4xx + 1u64 }
+    else if status >= 500u16 { m.server_5xx = m.server_5xx + 1u64 }
+    let cur: RouteStat = m.routes.lookup_str(route) ?? RouteStat { count: 0u64, errors: 0u64, sum_ns: 0u64, max_ns: 0u64 }
+    m.routes.insert_str_view(
+        route,
+        RouteStat {
+            count: cur.count + 1u64,
+            errors: cur.errors + if status >= 400u16 { 1u64 } else { 0u64 },
+            sum_ns: cur.sum_ns + latency_ns,
+            max_ns: if latency_ns > cur.max_ns { latency_ns } else { cur.max_ns },
+        },
+    )
+}
+
+pub fn Metrics.note_cache_hit(mut m: Metrics) { m.cache_hits = m.cache_hits + 1u64 }
+pub fn Metrics.note_rate_limited(mut m: Metrics) { m.rate_limited = m.rate_limited + 1u64 }
+pub fn Metrics.note_auth_failed(mut m: Metrics) { m.auth_failed = m.auth_failed + 1u64 }
+pub fn Metrics.note_breaker_open(mut m: Metrics) { m.breaker_open = m.breaker_open + 1u64 }
+pub fn Metrics.note_upstream_error(mut m: Metrics) { m.upstream_errors = m.upstream_errors + 1u64 }
+
+pub fn Metrics.total(m: Metrics) -> u64 { m.total }
+pub fn Metrics.ok_count(m: Metrics) -> u64 { m.ok_2xx }
+pub fn Metrics.client_error_count(m: Metrics) -> u64 { m.client_4xx }
+pub fn Metrics.server_error_count(m: Metrics) -> u64 { m.server_5xx }
+pub fn Metrics.cache_hit_count(m: Metrics) -> u64 { m.cache_hits }
+pub fn Metrics.rate_limited_count(m: Metrics) -> u64 { m.rate_limited }
+pub fn Metrics.auth_failed_count(m: Metrics) -> u64 { m.auth_failed }
+pub fn Metrics.breaker_open_count(m: Metrics) -> u64 { m.breaker_open }
+pub fn Metrics.upstream_error_count(m: Metrics) -> u64 { m.upstream_errors }
+pub fn Metrics.bytes_out(m: Metrics) -> u64 { m.bytes_out }
+
+/// Requests per second over the elapsed whole seconds since `start_ns` (0 under one second).
+pub fn Metrics.rps(m: Metrics, now_ns: u64) -> u64 {
+    if now_ns <= m.start_ns { return 0u64 }
+    let secs: u64 = (now_ns - m.start_ns) / 1_000_000_000u64
+    if secs == 0u64 { return 0u64 }
+    m.total / secs
+}
+
+pub fn Metrics.p50_ns(m: Metrics) -> u64 { m.latency.percentile_ns(50u64) }
+pub fn Metrics.p95_ns(m: Metrics) -> u64 { m.latency.percentile_ns(95u64) }
+pub fn Metrics.p99_ns(m: Metrics) -> u64 { m.latency.percentile_ns(99u64) }
+pub fn Metrics.mean_ns(m: Metrics) -> u64 { m.latency.mean_ns() }
+pub fn Metrics.max_ns(m: Metrics) -> u64 { m.latency.max_ns() }
+pub fn Metrics.latency_count(m: Metrics) -> u64 { m.latency.count() }
+
+/// Drops every counter and observation.
+pub fn Metrics.reset(mut m: Metrics) {
+    m.latency = Histogram.new()
+    m.routes.clear()
+    m.total = 0u64
+    m.ok_2xx = 0u64
+    m.client_4xx = 0u64
+    m.server_5xx = 0u64
+    m.cache_hits = 0u64
+    m.rate_limited = 0u64
+    m.auth_failed = 0u64
+    m.breaker_open = 0u64
+    m.upstream_errors = 0u64
+    m.bytes_out = 0u64
+}
+
+/// Stable route name for a path: the configured prefix when it matches, else the path.
+pub fn route_label(prefix: str, path: str) -> str {
+    if prefix.len() > 0u64 && path.starts_with(prefix) { return prefix.clone() }
+    path.clone()
+}
+
+/// JSON snapshot used by `GET /api/stats`: RPS, percentile estimates (microseconds),
+/// status classes, cache/limiter/breaker counters and per-route rows.
+pub fn Metrics.snapshot_json(m: Metrics, now_ns: u64) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(768u64)
+    b.push_str("{\"uptime_ms\":")
+    b.push_u64(if now_ns > m.start_ns { (now_ns - m.start_ns) / 1_000_000u64 } else { 0u64 })
+    b.push_str(",\"requests\":")
+    b.push_u64(m.total)
+    b.push_str(",\"rps\":")
+    b.push_u64(m.rps(now_ns))
+    b.push_str(",\"p50_us\":")
+    b.push_u64(m.p50_ns() / 1000u64)
+    b.push_str(",\"p95_us\":")
+    b.push_u64(m.p95_ns() / 1000u64)
+    b.push_str(",\"p99_us\":")
+    b.push_u64(m.p99_ns() / 1000u64)
+    b.push_str(",\"mean_us\":")
+    b.push_u64(m.mean_ns() / 1000u64)
+    b.push_str(",\"max_us\":")
+    b.push_u64(m.max_ns() / 1000u64)
+    b.push_str(",\"status\":{\"2xx\":")
+    b.push_u64(m.ok_2xx)
+    b.push_str(",\"4xx\":")
+    b.push_u64(m.client_4xx)
+    b.push_str(",\"5xx\":")
+    b.push_u64(m.server_5xx)
+    b.push_str("},\"cache_hits\":")
+    b.push_u64(m.cache_hits)
+    b.push_str(",\"rate_limited\":")
+    b.push_u64(m.rate_limited)
+    b.push_str(",\"auth_failed\":")
+    b.push_u64(m.auth_failed)
+    b.push_str(",\"breaker_open\":")
+    b.push_u64(m.breaker_open)
+    b.push_str(",\"upstream_errors\":")
+    b.push_u64(m.upstream_errors)
+    b.push_str(",\"bytes_out\":")
+    b.push_u64(m.bytes_out)
+    b.push_str(",\"routes\":[")
+    let first: bool = true
+    for i in 0..m.routes.len() {
+        let r: str = m.routes.keys_view()[i]
+        let st: RouteStat = m.routes.values_view()[i]
+        if !first { b.push_str(",") }
+        first = false
+        b.push_str("{\"route\":\"")
+        b.push_str(json_escape(r))
+        b.push_str("\",\"count\":")
+        b.push_u64(st.count)
+        b.push_str(",\"errors\":")
+        b.push_u64(st.errors)
+        b.push_str(",\"avg_us\":")
+        b.push_u64(if st.count > 0u64 { st.sum_ns / st.count / 1000u64 } else { 0u64 })
+        b.push_str(",\"max_us\":")
+        b.push_u64(st.max_ns / 1000u64)
+        b.push_str("}")
+    }
+    b.push_str("]}")
+    b.finish()
+}
+
+test "histogram: bucket boundaries are monotonic and cover the range" {
+    assert hist_bucket(0u64) == 0u64
+    assert hist_bucket(999u64) == 0u64
+    assert hist_bucket(1000u64) == 1u64
+    assert hist_bucket(511_000u64) == 511u64
+    assert hist_bucket(512_000u64) == 512u64
+    assert hist_bucket(700_000u64) > hist_bucket(512_000u64)
+    assert hist_bucket(1_000_000_000u64) > hist_bucket(700_000_000u64)
+    assert hist_bucket(std.u64.MAX) == 688u64
+    let prev: u64 = 0u64
+    for i in 0..692u64 {
+        let up: u64 = hist_bucket_upper_ns(i)
+        assert up > prev
+        prev = up
+    }
+    assert hist_bucket_upper_ns(700u64) == std.u64.MAX
+}
+
+test "histogram: percentiles on a known distribution" {
+    let h: Histogram = Histogram.new()
+    // 100 samples: 1..=100 us.
+    for i in 1..101u64 { h.observe(i * 1000u64) }
+    assert h.count() == 100u64
+    // Buckets are 1 us wide below 512 us, so the estimate is the bucket's upper bound.
+    let p50: u64 = h.percentile_ns(50u64)
+    assert p50 == 51_000u64
+    let p95: u64 = h.percentile_ns(95u64)
+    assert p95 == 96_000u64
+    let p99: u64 = h.percentile_ns(99u64)
+    assert p99 == 100_000u64
+    assert h.max_ns() == 100_000u64
+    assert h.min_ns() == 1_000u64
+    assert h.mean_ns() == 50_500u64
+}
+
+test "histogram: empty and single-sample edge cases" {
+    let h: Histogram = Histogram.new()
+    assert h.percentile_ns(50u64) == 0u64
+    assert h.mean_ns() == 0u64
+    assert h.min_ns() == 0u64
+    h.observe(4_000_000u64)
+    assert h.percentile_ns(50u64) >= 4_000_000u64
+    assert h.percentile_ns(100u64) >= 4_000_000u64
+    // Log-scale buckets estimate upward, never downward.
+    let big: u64 = h.percentile_ns(99u64)
+    assert big >= 4_000_000u64
+}
+
+test "histogram: log-scale percentiles bracket the true value" {
+    let h: Histogram = Histogram.new()
+    for _ in 0..100u64 { h.observe(2_500_000u64) } // 2.5 ms
+    let p99: u64 = h.percentile_ns(99u64)
+    assert p99 >= 2_500_000u64
+    assert p99 <= 2_500_000u64 + 2_500_000u64 / 4u64
+}
+
+test "metrics: records status classes, routes and RPS" {
+    let m: Metrics = Metrics.new(1_000_000_000u64)
+    m.record("/api/", 200u16, 2_000_000u64, 100u64)
+    m.record("/api/", 200u16, 3_000_000u64, 50u64)
+    m.record("/api/", 404u16, 1_000_000u64, 10u64)
+    m.record("/orders/", 503u16, 5_000_000u64, 20u64)
+    m.note_cache_hit()
+    m.note_rate_limited()
+    m.note_auth_failed()
+    m.note_breaker_open()
+    m.note_upstream_error()
+    assert m.total() == 4u64
+    assert m.ok_count() == 2u64
+    assert m.client_error_count() == 1u64
+    assert m.server_error_count() == 1u64
+    assert m.cache_hit_count() == 1u64
+    assert m.rate_limited_count() == 1u64
+    assert m.auth_failed_count() == 1u64
+    assert m.breaker_open_count() == 1u64
+    assert m.upstream_error_count() == 1u64
+    assert m.bytes_out() == 180u64
+    assert m.rps(3_000_000_000u64) == 2u64
+    assert m.rps(1_500_000_000u64) == 0u64
+    assert m.p50_ns() >= 1_000_000u64
+    let json: str = m.snapshot_json(3_000_000_000u64)
+    assert std.text.contains(json, "\"requests\":4")
+    assert std.text.contains(json, "\"rps\":2")
+    assert std.text.contains(json, "\"route\":\"/api/\"")
+    assert std.text.contains(json, "\"count\":3")
+    assert std.text.contains(json, "\"cache_hits\":1")
+    m.reset()
+    assert m.total() == 0u64
+    assert m.latency_count() == 0u64
+    assert std.text.contains(m.snapshot_json(3_000_000_000u64), "\"routes\":[]")
+}
+
+test "metrics: route_label picks the matching prefix" {
+    assert route_label("/api/", "/api/users") == "/api/"
+    assert route_label("/api/", "/other") == "/other"
+    assert route_label("", "/x") == "/x"
+}

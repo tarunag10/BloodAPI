@@ -1,0 +1,297 @@
+namespace blood_api
+
+// Per-upstream circuit breaker: closed -> open after `failure_threshold` consecutive
+// failures, open -> half-open after `cooldown_ms` against an injected clock, half-open
+// admits up to `half_open_max` probe requests; a probe success closes the circuit and a
+// probe failure reopens it for another cooldown.
+
+pub enum BreakerState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+pub fn BreakerState.name(s: BreakerState) -> str {
+    match s {
+        .Closed => "closed",
+        .Open => "open",
+        .HalfOpen => "half_open",
+    }
+}
+
+/// What `allow` decided for one request.
+pub enum Permit {
+    Allowed,
+    Probe,
+    Rejected,
+}
+
+@derive(Copy)
+pub struct BreakerConfig {
+    pub failure_threshold: u64,
+    pub cooldown_ms: u64,
+    pub half_open_max: u64,
+}
+
+pub fn BreakerConfig.new(failure_threshold: u64, cooldown_ms: u64, half_open_max: u64) -> BreakerConfig {
+    BreakerConfig {
+        failure_threshold: if failure_threshold == 0u64 { 1u64 } else { failure_threshold },
+        cooldown_ms,
+        half_open_max: if half_open_max == 0u64 { 1u64 } else { half_open_max },
+    }
+}
+
+pub struct CircuitBreaker {
+    config: BreakerConfig,
+    state: BreakerState,
+    consecutive_failures: u64,
+    opened_ns: u64,
+    probes_in_flight: u64,
+    transitions: u64,
+    admitted: u64,
+    rejected: u64,
+    failures: u64,
+    successes: u64,
+}
+
+pub fn CircuitBreaker.new(config: BreakerConfig) -> CircuitBreaker {
+    CircuitBreaker {
+        config,
+        state: .Closed,
+        consecutive_failures: 0u64,
+        opened_ns: 0u64,
+        probes_in_flight: 0u64,
+        transitions: 0u64,
+        admitted: 0u64,
+        rejected: 0u64,
+        failures: 0u64,
+        successes: 0u64,
+    }
+}
+
+pub fn CircuitBreaker.state(b: CircuitBreaker) -> BreakerState {
+    b.state
+}
+
+pub fn CircuitBreaker.state_name(b: CircuitBreaker) -> str {
+    b.state.name()
+}
+
+pub fn CircuitBreaker.is_open(b: CircuitBreaker) -> bool {
+    b.state is .Open
+}
+
+/// Decides whether a request may reach the upstream at `now_ns`.
+/// - Closed: `.Allowed`.
+/// - Open: `.Rejected` until `opened_ns + cooldown_ms` has passed, then it becomes half-open
+///   and hands out a probe permit (`.Probe`).
+/// - HalfOpen: a probe permit while fewer than `half_open_max` probes are in flight, else
+///   `.Rejected`.
+pub fn CircuitBreaker.allow(mut b: CircuitBreaker, now_ns: u64) -> Permit {
+    match b.state {
+        .Closed => {
+            b.admitted = b.admitted + 1u64
+            .Allowed
+        }
+        .Open => {
+            let cool_ns: u64 = b.config.cooldown_ms.saturating_mul(1_000_000u64)
+            if now_ns >= b.opened_ns + cool_ns {
+                b.state = .HalfOpen
+                b.probes_in_flight = 1u64
+                b.transitions = b.transitions + 1u64
+                b.admitted = b.admitted + 1u64
+                .Probe
+            } else {
+                b.rejected = b.rejected + 1u64
+                .Rejected
+            }
+        }
+        .HalfOpen => {
+            if b.probes_in_flight < b.config.half_open_max {
+                b.probes_in_flight = b.probes_in_flight + 1u64
+                b.admitted = b.admitted + 1u64
+                .Probe
+            } else {
+                b.rejected = b.rejected + 1u64
+                .Rejected
+            }
+        }
+    }
+}
+
+/// Records a successful upstream call. Closed clears the failure streak; a half-open probe
+/// success closes the circuit.
+pub fn CircuitBreaker.record_success(mut b: CircuitBreaker) {
+    b.successes = b.successes + 1u64
+    match b.state {
+        .Closed => {
+            b.consecutive_failures = 0u64
+        }
+        .HalfOpen => {
+            if b.probes_in_flight > 0u64 { b.probes_in_flight = b.probes_in_flight - 1u64 }
+            b.state = .Closed
+            b.consecutive_failures = 0u64
+            b.transitions = b.transitions + 1u64
+        }
+        .Open => ()
+    }
+}
+
+/// Records a failed upstream call (transport error or a 5xx). Opens the circuit once the
+/// consecutive-failure threshold is reached, and reopens immediately from half-open.
+pub fn CircuitBreaker.record_failure(mut b: CircuitBreaker, now_ns: u64) {
+    b.failures = b.failures + 1u64
+    match b.state {
+        .Closed => {
+            b.consecutive_failures = b.consecutive_failures + 1u64
+            if b.consecutive_failures >= b.config.failure_threshold {
+                b.state = .Open
+                b.opened_ns = now_ns
+                b.probes_in_flight = 0u64
+                b.transitions = b.transitions + 1u64
+            }
+        }
+        .HalfOpen => {
+            b.state = .Open
+            b.opened_ns = now_ns
+            b.probes_in_flight = 0u64
+            b.transitions = b.transitions + 1u64
+        }
+        .Open => {
+            b.opened_ns = now_ns
+        }
+    }
+}
+
+/// Forces the circuit closed and clears counters.
+pub fn CircuitBreaker.reset(mut b: CircuitBreaker) {
+    b.state = .Closed
+    b.consecutive_failures = 0u64
+    b.opened_ns = 0u64
+    b.probes_in_flight = 0u64
+    b.transitions = 0u64
+    b.admitted = 0u64
+    b.rejected = 0u64
+    b.failures = 0u64
+    b.successes = 0u64
+}
+
+pub fn CircuitBreaker.admitted(b: CircuitBreaker) -> u64 {
+    b.admitted
+}
+
+pub fn CircuitBreaker.rejected(b: CircuitBreaker) -> u64 {
+    b.rejected
+}
+
+pub fn CircuitBreaker.transitions(b: CircuitBreaker) -> u64 {
+    b.transitions
+}
+
+pub fn CircuitBreaker.failures(b: CircuitBreaker) -> u64 {
+    b.failures
+}
+
+pub fn CircuitBreaker.successes(b: CircuitBreaker) -> u64 {
+    b.successes
+}
+
+/// JSON object with the breaker's state and counters.
+pub fn CircuitBreaker.stats_json(b: CircuitBreaker) -> str {
+    let sb: std.text.Builder = std.text.Builder.with_capacity(200u64)
+    sb.push_str("{\"state\":\"")
+    sb.push_str(b.state_name())
+    sb.push_str("\",\"failure_threshold\":")
+    sb.push_u64(b.config.failure_threshold)
+    sb.push_str(",\"cooldown_ms\":")
+    sb.push_u64(b.config.cooldown_ms)
+    sb.push_str(",\"consecutive_failures\":")
+    sb.push_u64(b.consecutive_failures)
+    sb.push_str(",\"probes_in_flight\":")
+    sb.push_u64(b.probes_in_flight)
+    sb.push_str(",\"admitted\":")
+    sb.push_u64(b.admitted)
+    sb.push_str(",\"rejected\":")
+    sb.push_u64(b.rejected)
+    sb.push_str(",\"failures\":")
+    sb.push_u64(b.failures)
+    sb.push_str(",\"successes\":")
+    sb.push_u64(b.successes)
+    sb.push_str(",\"transitions\":")
+    sb.push_u64(b.transitions)
+    sb.push_str("}")
+    sb.finish()
+}
+
+test "breaker: opens after consecutive failures and rejects while open" {
+    let b: CircuitBreaker = CircuitBreaker.new(BreakerConfig.new(3u64, 1000u64, 1u64))
+    let t: u64 = 1_000_000_000u64
+    assert b.allow(t) is .Allowed
+    b.record_failure(t)
+    b.record_failure(t)
+    assert b.state() is .Closed
+    assert b.allow(t) is .Allowed
+    b.record_failure(t)
+    assert b.state() is .Open
+    assert b.allow(t + 1_000_000u64) is .Rejected
+    assert b.is_open()
+    assert b.rejected() == 1u64
+    assert b.transitions() == 1u64
+}
+
+test "breaker: a success resets the failure streak while closed" {
+    let b: CircuitBreaker = CircuitBreaker.new(BreakerConfig.new(2u64, 1000u64, 1u64))
+    let t: u64 = 1_000_000_000u64
+    b.record_failure(t)
+    b.record_success()
+    b.record_failure(t)
+    assert b.state() is .Closed
+    assert b.successes() == 1u64
+}
+
+test "breaker: cooldown hands out one probe, success closes" {
+    let b: CircuitBreaker = CircuitBreaker.new(BreakerConfig.new(1u64, 500u64, 1u64))
+    let t: u64 = 10_000_000_000u64
+    b.record_failure(t)
+    assert b.state() is .Open
+    assert b.allow(t + 499_000_000u64) is .Rejected
+    assert b.allow(t + 500_000_000u64) is .Probe
+    assert b.state() is .HalfOpen
+    // No second probe while the first is in flight.
+    assert b.allow(t + 500_000_000u64) is .Rejected
+    b.record_success()
+    assert b.state() is .Closed
+    assert b.allow(t + 500_000_000u64) is .Allowed
+    assert b.transitions() == 3u64
+}
+
+test "breaker: failed probe reopens for another cooldown" {
+    let b: CircuitBreaker = CircuitBreaker.new(BreakerConfig.new(2u64, 100u64, 1u64))
+    let t: u64 = 10_000_000_000u64
+    b.record_failure(t)
+    b.record_failure(t)
+    assert b.state() is .Open
+    let t2: u64 = t + 100_000_000u64
+    assert b.allow(t2) is .Probe
+    b.record_failure(t2)
+    assert b.state() is .Open
+    assert b.allow(t2 + 50_000_000u64) is .Rejected
+    assert b.allow(t2 + 100_000_000u64) is .Probe
+    assert b.transitions() == 4u64
+}
+
+test "breaker: half-open max probes and stats JSON" {
+    let b: CircuitBreaker = CircuitBreaker.new(BreakerConfig.new(1u64, 10u64, 2u64))
+    let t: u64 = 1_000_000_000u64
+    b.record_failure(t)
+    assert b.allow(t + 10_000_000u64) is .Probe
+    assert b.allow(t + 10_000_000u64) is .Probe
+    assert b.allow(t + 10_000_000u64) is .Rejected
+    let json: str = b.stats_json()
+    assert std.text.contains(json, "\"state\":\"half_open\"")
+    assert std.text.contains(json, "\"failure_threshold\":1")
+    assert std.text.contains(json, "\"rejected\":1")
+    b.reset()
+    assert b.state() is .Closed
+    assert b.transitions() == 0u64
+}
