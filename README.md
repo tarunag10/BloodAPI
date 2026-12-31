@@ -281,3 +281,7 @@ MISS→HIT with `X-Cache`, 429 + `Retry-After`, breaker 503 after 5xx, 502 trans
 5. Histogram: finer buckets below 1 µs and Prometheus text exposition alongside JSON stats.
 6. More HTTP-layer tests for breaker half-open recovery and single-flight under concurrent
    `http.call` tasks.
+
+## BloodWorks
+
+Part of the [BloodWorks](https://github.com/tarunag10/BloodWorks) Blood fleet (hub README, catalog and the generated per-repo verification ledger: [docs/FLEET_VERIFICATION.md](https://github.com/tarunag10/BloodWorks/blob/main/docs/FLEET_VERIFICATION.md)).
