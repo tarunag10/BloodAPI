@@ -113,14 +113,14 @@ fn in_req_of(req: http.Request, started_ns: u64) -> InReq {
     let (path, query): (str, str) = split_target(target)
     let method: str = "GET"
     match req.method() {
-        .Get => method = "GET".clone(),
-        .Post => method = "POST".clone(),
-        .Put => method = "PUT".clone(),
-        .Delete => method = "DELETE".clone(),
-        .Patch => method = "PATCH".clone(),
-        .Head => method = "HEAD".clone(),
-        .Options => method = "OPTIONS".clone(),
-        _ => method = "GET".clone(),
+        .Get => method = "GET",
+        .Post => method = "POST",
+        .Put => method = "PUT",
+        .Delete => method = "DELETE",
+        .Patch => method = "PATCH",
+        .Head => method = "HEAD",
+        .Options => method = "OPTIONS",
+        _ => method = "GET",
     }
     let body: Vec<u8> = Vec.with_capacity<u8>(req.body_bytes().len)
     let raw: [u8] = req.body_bytes()
@@ -260,7 +260,7 @@ pub layer Gateway(move cfg: GatewayConfig): http.App needs { http.Client, std.sy
                 let (routes_n, uptime_ms): (u64, u64) = std.sync.Shared.with_mutex(gw, { g =>
                     (g.cfg.routes.len(), if now > g.start_ns { (now - g.start_ns) / 1_000_000u64 } else { 0u64 })
                 })
-                http.Response.json(200u16, HealthBody { ok: true, service: "bloodapi".clone(), routes: routes_n, uptime_ms })
+                http.Response.json(200u16, HealthBody { ok: true, service: "bloodapi", routes: routes_n, uptime_ms })
             }
             ROUTE_PROXY | ROUTE_PROXY_POST | ROUTE_PROXY_PUT | ROUTE_PROXY_DELETE | ROUTE_PROXY_PATCH => {
                 // /api/echo is the built-in test upstream (no external socket needed).
@@ -321,7 +321,7 @@ fn echo_outcome(plan: ProxyPlan) -> UpstreamOutcome {
     UpstreamOutcome {
         ok: true,
         status: 200u16,
-        content_type: "application/json".clone(),
+        content_type: "application/json",
         body: b.finish(),
     }
 }
@@ -345,11 +345,11 @@ priv fn method_name(m: http.Method) -> str {
 /// of one synthetic route whose upstream is unreachable (the bench proxies through a stub).
 pub fn bench_config() -> GatewayConfig {
     GatewayConfig {
-        secret: "bench-secret".clone(),
+        secret: "bench-secret",
         routes: [
             RouteConfig {
-                prefix: "/api/".clone(),
-                upstream: "http://127.0.0.1:9".clone(),
+                prefix: "/api/",
+                upstream: "http://127.0.0.1:9",
                 strip_prefix: true,
                 auth: true,
                 limit_rps: 50_000u64,

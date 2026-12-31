@@ -109,8 +109,8 @@ fn bench_cmd(n: u64) -> u8 needs { std.sys.Host } {
         secret: secret.clone(),
         routes: [
             RouteConfig {
-                prefix: "/api/".clone(),
-                upstream: "http://bench.stub/api".clone(),
+                prefix: "/api/",
+                upstream: "http://bench.stub/api",
                 strip_prefix: true,
                 auth: true,
                 limit_rps: 1_000_000u64,
@@ -129,8 +129,8 @@ fn bench_cmd(n: u64) -> u8 needs { std.sys.Host } {
     let upstream: UpstreamOutcome = UpstreamOutcome {
         ok: true,
         status: 200u16,
-        content_type: "application/json".clone(),
-        body: payload.clone(),
+        content_type: "application/json",
+        body: payload,
     }
     let now_s: i64 = 1_700_000_000i64
     let lat: Histogram = Histogram.new()
@@ -138,12 +138,12 @@ fn bench_cmd(n: u64) -> u8 needs { std.sys.Host } {
         let k: u64 = i % keys
         let now: u64 = std.perf.now_ns()
         let req: InReq = InReq {
-            method: "GET".clone(),
+            method: "GET",
             path: "/api/items/${k}",
-            query: "".clone(),
+            query: "",
             bearer: .Some(token.clone()),
-            client: "127.0.0.1".clone(),
-            content_type: "".clone(),
+            client: "127.0.0.1",
+            content_type: "",
             body: Vec.new<u8>(),
             started_ns: now,
         }

@@ -183,7 +183,7 @@ pub fn forward_path(r: RouteConfig, path: str) -> str {
         path.clone()
     }
     if rest.len() == 0u64 {
-        "/".clone()
+        "/"
     } else if rest.starts_with("/") {
         rest
     } else {
@@ -300,9 +300,9 @@ pub fn GatewayState.begin(
             g.metrics.record(route_label.clone(), 429u16, latency, body.len())
             return .Reply(OutResp {
                 status: 429u16,
-                content_type: "application/json".clone(),
+                content_type: "application/json",
                 body,
-                cache: "BYPASS".clone(),
+                cache: "BYPASS",
                 request_id: rid,
                 route: route_label,
                 limit_remaining: .Some(d.remaining),
@@ -329,7 +329,7 @@ pub fn GatewayState.begin(
                     status: hit.status,
                     content_type: hit.content_type,
                     body: hit.body,
-                    cache: "HIT".clone(),
+                    cache: "HIT",
                     request_id: rid,
                     route: route_label,
                     limit_remaining,
@@ -364,9 +364,9 @@ pub fn GatewayState.begin(
                 g.metrics.record(route_label.clone(), 503u16, latency, body.len())
                 return .Reply(OutResp {
                     status: 503u16,
-                    content_type: "application/json".clone(),
+                    content_type: "application/json",
                     body,
-                    cache: "BYPASS".clone(),
+                    cache: "BYPASS",
                     request_id: rid,
                     route: route_label,
                     limit_remaining,
@@ -427,7 +427,7 @@ pub fn GatewayState.finish(mut g: GatewayState, plan: ProxyPlan, outcome: Upstre
         status: outcome.status,
         content_type: outcome.content_type.clone(),
         body: outcome.body.clone(),
-        cache: if plan.cacheable { "MISS".clone() } else { "BYPASS".clone() },
+        cache: if plan.cacheable { "MISS" } else { "BYPASS" },
         request_id: plan.request_id.clone(),
         route: plan.route_prefix.clone(),
         limit_remaining: plan.limit_remaining,
@@ -448,7 +448,7 @@ pub fn GatewayState.poll_cache(mut g: GatewayState, cache_key: str, request_id: 
                 status: hit.status,
                 content_type: hit.content_type,
                 body: hit.body,
-                cache: "HIT".clone(),
+                cache: "HIT",
                 request_id: request_id.clone(),
                 route: route.clone(),
                 limit_remaining: .None,
@@ -617,7 +617,7 @@ test "gateway config: decodes the bare route array form" {
 
 test "gateway: longest prefix match and forwarded path" {
     let cfg: GatewayConfig = GatewayConfig {
-        secret: "x".clone(),
+        secret: "x",
         routes: [
             RouteConfig { prefix: "/a/", upstream: "http://up1", strip_prefix: true },
             RouteConfig { prefix: "/a/deep/", upstream: "http://up2", strip_prefix: true },
@@ -637,7 +637,7 @@ test "gateway: longest prefix match and forwarded path" {
 
 test "gateway pipeline: 404, 401, rate limit, cache HIT and breaker 503" {
     let cfg: GatewayConfig = GatewayConfig {
-        secret: "test-secret".clone(),
+        secret: "test-secret",
         routes: [
             RouteConfig {
                 prefix: "/open/", upstream: "http://up/open", strip_prefix: true,
@@ -654,26 +654,26 @@ test "gateway pipeline: 404, 401, rate limit, cache HIT and breaker 503" {
     let t: u64 = 10_000_000_000u64
     let now_s: i64 = 1700000100i64
     // no route
-    let step: Step = g.begin(InReq { method: "GET".clone(), path: "/zzz".clone(), query: "".clone(), bearer: .None, client: "t".clone(), content_type: "".clone(), body: Vec.new<u8>(), started_ns: t }, t, now_s)
+    let step: Step = g.begin(InReq { method: "GET", path: "/zzz", query: "", bearer: .None, client: "t", content_type: "", body: Vec.new<u8>(), started_ns: t }, t, now_s)
     match step {
         .Reply(r) => { assert r.status == 404u16; assert r.cache == "BYPASS" }
         _ => assert false,
     }
     // missing token
-    let step2: Step = g.begin(InReq { method: "GET".clone(), path: "/svc/x".clone(), query: "".clone(), bearer: .None, client: "t".clone(), content_type: "".clone(), body: Vec.new<u8>(), started_ns: t }, t, now_s)
+    let step2: Step = g.begin(InReq { method: "GET", path: "/svc/x", query: "", bearer: .None, client: "t", content_type: "", body: Vec.new<u8>(), started_ns: t }, t, now_s)
     match step2 {
         .Reply(r) => { assert r.status == 401u16; assert std.text.contains(r.body, "missing_token") }
         _ => assert false,
     }
     // bad token
-    let step3: Step = g.begin(InReq { method: "GET".clone(), path: "/svc/x".clone(), query: "".clone(), bearer: .Some("abc.def.ghi".clone()), client: "t".clone(), content_type: "".clone(), body: Vec.new<u8>(), started_ns: t }, t, now_s)
+    let step3: Step = g.begin(InReq { method: "GET", path: "/svc/x", query: "", bearer: .Some("abc.def.ghi"), client: "t", content_type: "", body: Vec.new<u8>(), started_ns: t }, t, now_s)
     match step3 {
         .Reply(r) => { assert r.status == 401u16; assert std.text.contains(r.body, "jwt_") }
         _ => assert false,
     }
     // valid token, first call is a cache miss -> Proxy plan
     let token: str = jwt_sign("test-secret", "{\"alg\":\"HS256\",\"typ\":\"JWT\"}", "{\"sub\":\"u1\",\"exp\":1700000600}")
-    let req: InReq = InReq { method: "GET".clone(), path: "/svc/x".clone(), query: "".clone(), bearer: .Some(token.clone()), client: "t".clone(), content_type: "".clone(), body: Vec.new<u8>(), started_ns: t }
+    let req: InReq = InReq { method: "GET", path: "/svc/x", query: "", bearer: .Some(token.clone()), client: "t", content_type: "", body: Vec.new<u8>(), started_ns: t }
     let step4: Step = g.begin(req, t, now_s)
     let plan: ProxyPlan = match step4 {
         .Proxy(p) => p,
@@ -682,17 +682,17 @@ test "gateway pipeline: 404, 401, rate limit, cache HIT and breaker 503" {
     assert plan.path == "/x"
     assert plan.upstream == "http://up/svc"
     assert plan.limit == .Some(2u64)
-    let out: OutResp = g.finish(plan, UpstreamOutcome { ok: true, status: 200u16, content_type: "application/json".clone(), body: "{\"up\":true}".clone() }, t + 1_000_000u64)
+    let out: OutResp = g.finish(plan, UpstreamOutcome { ok: true, status: 200u16, content_type: "application/json", body: "{\"up\":true}" }, t + 1_000_000u64)
     assert out.status == 200u16
     assert out.cache == "MISS"
     // second call: cache HIT, no upstream call
-    let step5: Step = g.begin(InReq { method: "GET".clone(), path: "/svc/x".clone(), query: "".clone(), bearer: .Some(token.clone()), client: "t".clone(), content_type: "".clone(), body: Vec.new<u8>(), started_ns: t }, t + 2_000_000u64, now_s)
+    let step5: Step = g.begin(InReq { method: "GET", path: "/svc/x", query: "", bearer: .Some(token.clone()), client: "t", content_type: "", body: Vec.new<u8>(), started_ns: t }, t + 2_000_000u64, now_s)
     match step5 {
         .Reply(r) => { assert r.status == 200u16; assert r.cache == "HIT"; assert r.body == "{\"up\":true}" }
         _ => assert false,
     }
     // third call with the same token: bucket capacity 2 is exhausted -> 429
-    let step6: Step = g.begin(InReq { method: "POST".clone(), path: "/svc/x".clone(), query: "".clone(), bearer: .Some(token.clone()), client: "t".clone(), content_type: "application/json".clone(), body: Vec.new<u8>(), started_ns: t + 3_000_000u64 }, t + 3_000_000u64, now_s)
+    let step6: Step = g.begin(InReq { method: "POST", path: "/svc/x", query: "", bearer: .Some(token.clone()), client: "t", content_type: "application/json", body: Vec.new<u8>(), started_ns: t + 3_000_000u64 }, t + 3_000_000u64, now_s)
     match step6 {
         .Reply(r) => {
             assert r.status == 429u16
@@ -704,14 +704,14 @@ test "gateway pipeline: 404, 401, rate limit, cache HIT and breaker 503" {
     }
     // another principal is unaffected by the first one's bucket
     let token2: str = jwt_sign("test-secret", "{\"alg\":\"HS256\",\"typ\":\"JWT\"}", "{\"sub\":\"u2\",\"exp\":1700000600}")
-    let step7: Step = g.begin(InReq { method: "POST".clone(), path: "/svc/x".clone(), query: "".clone(), bearer: .Some(token2.clone()), client: "t".clone(), content_type: "application/json".clone(), body: Vec.new<u8>(), started_ns: t + 4_000_000u64 }, t + 4_000_000u64, now_s)
+    let step7: Step = g.begin(InReq { method: "POST", path: "/svc/x", query: "", bearer: .Some(token2.clone()), client: "t", content_type: "application/json", body: Vec.new<u8>(), started_ns: t + 4_000_000u64 }, t + 4_000_000u64, now_s)
     match step7 {
         .Proxy(p) => { assert p.path == "/x" }
         _ => assert false,
     }
     // breaker: two upstream failures open it, the third request gets 503
     let cfg2: GatewayConfig = GatewayConfig {
-        secret: "test-secret".clone(),
+        secret: "test-secret",
         routes: [RouteConfig {
             prefix: "/brk/", upstream: "http://up/brk", strip_prefix: true,
             auth: false, limit_rps: 0u64, cache_ttl_ms: 0i64, breaker: true,
@@ -719,13 +719,13 @@ test "gateway pipeline: 404, 401, rate limit, cache HIT and breaker 503" {
         }],
     }
     let g2: GatewayState = GatewayState.new(cfg2, 0u64)
-    let s1: Step = g2.begin(InReq { method: "GET".clone(), path: "/brk/a".clone(), query: "".clone(), bearer: .None, client: "t".clone(), content_type: "".clone(), body: Vec.new<u8>(), started_ns: t }, t, now_s)
+    let s1: Step = g2.begin(InReq { method: "GET", path: "/brk/a", query: "", bearer: .None, client: "t", content_type: "", body: Vec.new<u8>(), started_ns: t }, t, now_s)
     let p1: ProxyPlan = match s1 { .Proxy(p) => p, _ => { assert false; ProxyPlan { route_idx: 0u64, route_prefix: "".clone(), upstream: "".clone(), method: "".clone(), path: "".clone(), query: "".clone(), content_type: "".clone(), body: Vec.new<u8>(), request_id: "".clone(), started_ns: 0u64, cache_key: "".clone(), cache_ttl_ms: 0i64, cacheable: false, probe: false, limit: .None, limit_remaining: .None } } }
-    g2.finish(p1, UpstreamOutcome { ok: true, status: 502u16, content_type: "text/plain".clone(), body: "bad".clone() }, t)
-    let s2: Step = g2.begin(InReq { method: "GET".clone(), path: "/brk/a".clone(), query: "".clone(), bearer: .None, client: "t".clone(), content_type: "".clone(), body: Vec.new<u8>(), started_ns: t }, t, now_s)
+    g2.finish(p1, UpstreamOutcome { ok: true, status: 502u16, content_type: "text/plain", body: "bad" }, t)
+    let s2: Step = g2.begin(InReq { method: "GET", path: "/brk/a", query: "", bearer: .None, client: "t", content_type: "", body: Vec.new<u8>(), started_ns: t }, t, now_s)
     let p2: ProxyPlan = match s2 { .Proxy(p) => p, _ => { assert false; p1_clone() } }
-    g2.finish(p2, UpstreamOutcome { ok: true, status: 500u16, content_type: "text/plain".clone(), body: "bad".clone() }, t)
-    let s3: Step = g2.begin(InReq { method: "GET".clone(), path: "/brk/a".clone(), query: "".clone(), bearer: .None, client: "t".clone(), content_type: "".clone(), body: Vec.new<u8>(), started_ns: t }, t, now_s)
+    g2.finish(p2, UpstreamOutcome { ok: true, status: 500u16, content_type: "text/plain", body: "bad" }, t)
+    let s3: Step = g2.begin(InReq { method: "GET", path: "/brk/a", query: "", bearer: .None, client: "t", content_type: "", body: Vec.new<u8>(), started_ns: t }, t, now_s)
     match s3 {
         .Reply(r) => { assert r.status == 503u16; assert std.text.contains(r.body, "breaker_open") }
         _ => assert false,
@@ -736,12 +736,12 @@ test "gateway pipeline: 404, 401, rate limit, cache HIT and breaker 503" {
 }
 
 priv fn p1_clone() -> ProxyPlan {
-    ProxyPlan { route_idx: 0u64, route_prefix: "".clone(), upstream: "".clone(), method: "".clone(), path: "".clone(), query: "".clone(), content_type: "".clone(), body: Vec.new<u8>(), request_id: "".clone(), started_ns: 0u64, cache_key: "".clone(), cache_ttl_ms: 0i64, cacheable: false, probe: false, limit: .None, limit_remaining: .None }
+    ProxyPlan { route_idx: 0u64, route_prefix: "", upstream: "", method: "", path: "", query: "", content_type: "", body: Vec.new<u8>(), request_id: "", started_ns: 0u64, cache_key: "", cache_ttl_ms: 0i64, cacheable: false, probe: false, limit: .None, limit_remaining: .None }
 }
 
 test "gateway pipeline: single-flight Wait, then waiter sees the cache" {
     let cfg: GatewayConfig = GatewayConfig {
-        secret: "test-secret".clone(),
+        secret: "test-secret",
         routes: [RouteConfig {
             prefix: "/sf/", upstream: "http://up/sf", strip_prefix: true,
             auth: false, limit_rps: 0u64, cache_ttl_ms: 60000i64, breaker: false,
@@ -749,10 +749,10 @@ test "gateway pipeline: single-flight Wait, then waiter sees the cache" {
     }
     let g: GatewayState = GatewayState.new(cfg, 0u64)
     let t: u64 = 10_000_000_000u64
-    let mk: InReq = InReq { method: "GET".clone(), path: "/sf/x".clone(), query: "".clone(), bearer: .None, client: "t".clone(), content_type: "".clone(), body: Vec.new<u8>(), started_ns: t }
+    let mk: InReq = InReq { method: "GET", path: "/sf/x", query: "", bearer: .None, client: "t", content_type: "", body: Vec.new<u8>(), started_ns: t }
     let s1: Step = g.begin(mk, t, 1700000100i64)
     let p1: ProxyPlan = match s1 { .Proxy(p) => p, _ => { assert false; p1_clone() } }
-    let mk2: InReq = InReq { method: "GET".clone(), path: "/sf/x".clone(), query: "".clone(), bearer: .None, client: "t".clone(), content_type: "".clone(), body: Vec.new<u8>(), started_ns: t }
+    let mk2: InReq = InReq { method: "GET", path: "/sf/x", query: "", bearer: .None, client: "t", content_type: "", body: Vec.new<u8>(), started_ns: t }
     let s2: Step = g.begin(mk2, t + 1000u64, 1700000100i64)
     match s2 {
         .Wait { cache_key, request_id, route } => {
@@ -761,7 +761,7 @@ test "gateway pipeline: single-flight Wait, then waiter sees the cache" {
             assert route == "/sf/"
             // still missing while the leader runs
             assert g.poll_cache(cache_key.clone(), request_id.clone(), route.clone(), t, t + 2000u64) is .Wait { .. }
-            g.finish(p1, UpstreamOutcome { ok: true, status: 200u16, content_type: "application/json".clone(), body: "{\"v\":1}".clone() }, t + 5_000_000u64)
+            g.finish(p1, UpstreamOutcome { ok: true, status: 200u16, content_type: "application/json", body: "{\"v\":1}" }, t + 5_000_000u64)
             match g.poll_cache(cache_key, request_id, route, t, t + 6_000_000u64) {
                 .Reply(r) => { assert r.status == 200u16; assert r.cache == "HIT"; assert r.body == "{\"v\":1}" }
                 _ => assert false,

@@ -7,8 +7,8 @@ priv fn api_test_config() -> GatewayConfig {
         secret: API_TEST_SECRET.clone(),
         routes: [
             RouteConfig {
-                prefix: "/svc/".clone(),
-                upstream: "http://upstream.test/api".clone(),
+                prefix: "/svc/",
+                upstream: "http://upstream.test/api",
                 strip_prefix: true,
                 auth: true,
                 limit_rps: 3u64,
@@ -18,8 +18,8 @@ priv fn api_test_config() -> GatewayConfig {
                 cooldown_ms: 60_000u64,
             },
             RouteConfig {
-                prefix: "/brk/".clone(),
-                upstream: "http://upstream.test/fail".clone(),
+                prefix: "/brk/",
+                upstream: "http://upstream.test/fail",
                 strip_prefix: true,
                 auth: false,
                 limit_rps: 0u64,
@@ -29,8 +29,8 @@ priv fn api_test_config() -> GatewayConfig {
                 cooldown_ms: 60_000u64,
             },
             RouteConfig {
-                prefix: "/plain/".clone(),
-                upstream: "http://upstream.test/plain".clone(),
+                prefix: "/plain/",
+                upstream: "http://upstream.test/plain",
                 strip_prefix: true,
                 auth: false,
                 limit_rps: 0u64,
