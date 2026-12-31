@@ -92,6 +92,42 @@ pub fn ResponseCache.get(mut c: ResponseCache, key: str, now_ns: u64) -> Option<
     }
 }
 
+/// Like `get`, but does not touch hit/miss counters (used by single-flight waiters polling for
+/// a leader's result). Expired entries are dropped and counted as expired.
+pub fn ResponseCache.peek(mut c: ResponseCache, key: str, now_ns: u64) -> Option<CachedResponse> {
+    match c.entries.lookup_str(key) {
+        .None => .None,
+        .Some(e) => {
+            if e.expires_ns <= now_ns {
+                let _ = c.entries.remove(key)
+                if c.total_bytes >= e.bytes { c.total_bytes = c.total_bytes - e.bytes } else { c.total_bytes = 0u64 }
+                c.expired = c.expired + 1u64
+                return .None
+            }
+            let aged: Entry = Entry {
+                status: e.status,
+                content_type: e.content_type.clone(),
+                body: e.body.clone(),
+                bytes: e.bytes,
+                expires_ns: e.expires_ns,
+                last_used_ns: now_ns,
+            }
+            c.entries.insert_str_view(key, aged)
+            .Some(CachedResponse {
+                status: e.status,
+                content_type: e.content_type,
+                body: e.body,
+                age_ns: if now_ns > e.last_used_ns { now_ns - e.last_used_ns } else { 0u64 },
+            })
+        }
+    }
+}
+
+/// Counts one cache hit externally observed (e.g. by a coalesced waiter).
+pub fn ResponseCache.note_hit(mut c: ResponseCache) {
+    c.hits = c.hits + 1u64
+}
+
 /// Removes the least-recently-used entry (smallest `last_used_ns`), returning the bytes freed.
 priv fn evict_lru(mut c: ResponseCache, keep: str) -> u64 {
     let victim: Option<str> = .None

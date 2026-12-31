@@ -1,0 +1,331 @@
+namespace blood_api
+
+// HTTP layer: admin API, dashboard and the gateway catch-all that drives the pipeline in
+// `gateway.blood` and proxies upstreams through `http.Client`.
+
+pub const ROUTE_INDEX: u32 = 0u32
+pub const ROUTE_STATS: u32 = 1u32
+pub const ROUTE_ROUTES: u32 = 2u32
+pub const ROUTE_CACHE_CLEAR: u32 = 3u32
+pub const ROUTE_HEALTH: u32 = 4u32
+pub const ROUTE_PROXY: u32 = 5u32
+pub const ROUTE_PROXY_POST: u32 = 6u32
+pub const ROUTE_PROXY_PUT: u32 = 7u32
+pub const ROUTE_PROXY_DELETE: u32 = 8u32
+pub const ROUTE_PROXY_PATCH: u32 = 9u32
+
+pub fn endpoints() -> Vec<http.Endpoint> {
+    [
+        http.get_route("/"),
+        http.get_route("/api/stats"),
+        http.get_route("/api/routes"),
+        http.post_route("/api/cache/clear"),
+        http.get_route("/api/health"),
+        http.route(.Get, "/*rest"),
+        http.route(.Post, "/*rest"),
+        http.route(.Put, "/*rest"),
+        http.route(.Delete, "/*rest"),
+        http.route(.Patch, "/*rest"),
+    ]
+}
+
+@derive(std.Json)
+struct HealthBody {
+    ok: bool,
+    service: str,
+    routes: u64,
+    uptime_ms: u64,
+}
+
+/// Copies a byte slice into an owned `Vec<u8>`.
+pub fn copy_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len)
+    for i in 0..src.len { out.push(src[i]) }
+    out
+}
+
+/// Builds the upstream URL `<upstream><path>[?<query>]`.
+pub fn upstream_url(upstream: str, path: str, query: str) -> str {
+    if query.len() == 0u64 {
+        "${upstream}${path}"
+    } else {
+        "${upstream}${path}?${query}"
+    }
+}
+
+/// Performs one upstream call through the provided `http.Client`, never failing: transport
+/// errors become `ok=false` with status 502 so the breaker and metrics see them.
+fn call_upstream(plan: ProxyPlan) -> UpstreamOutcome needs { http.Client } {
+    let url: str = upstream_url(plan.upstream, plan.path, plan.query)
+    let base: http.ClientRequest = match plan.method {
+        m if m == "GET" => http.ClientRequest.get(url),
+        m if m == "POST" => http.ClientRequest.post(url),
+        m if m == "PUT" => http.ClientRequest.put(url),
+        m if m == "DELETE" => http.ClientRequest.delete(url),
+        m if m == "PATCH" => http.ClientRequest.patch(url),
+        m if m == "HEAD" => http.ClientRequest.head(url),
+        _ => http.ClientRequest.new(http.Method.Get, url),
+    }
+    if plan.body.len() > 0u64 {
+        if plan.content_type.len() > 0u64 {
+            let ct: str = plan.content_type.clone()
+            let vt: Option<http.ClientRequest> = try {
+                .Some(base.with_header("Content-Type", ct)?)
+            } catch {
+                _ => .None
+            }
+            let base1: http.ClientRequest = match vt { .Some(v) => v, .None => http.ClientRequest.new(http.Method.Get, "about:blank") }
+            base = base1
+        }
+        let bbody: Vec<u8> = copy_bytes(plan.body.view_of())
+        base = base.with_bytes_body(move bbody)
+    }
+    let timeout: http.ClientTimeout = http.ClientTimeout { connect_ms: 2_000u64, headers_ms: 5_000u64, total_ms: 15_000u64, idle_ms: 10_000u64 }
+    let req: http.ClientRequest = base.with_timeout(timeout).with_max_response_bytes(4_194_304u64)
+    let resp: http.ClientResponse = http.Client.execute(req) catch {
+        _ => return UpstreamOutcome { ok: false, status: 502u16, content_type: "application/json", body: "{\"error\":\"upstream_unreachable\",\"message\":\"upstream request failed\"}" }
+    }
+    let ct: str = resp.headers.get("Content-Type") ?? "application/octet-stream"
+    let body: str = std.text.from_utf8_lossy(resp.body.view_of())
+    UpstreamOutcome { ok: true, status: resp.status, content_type: ct, body }
+}
+
+/// Splits the catch-all path into (path, query) for the pipeline.
+priv fn split_target(target: str) -> (str, str) {
+    let raw: [u8] = target
+    for i in 0..raw.len {
+        if raw[i] == '?' {
+            return (std.text.from_utf8_lossy(raw[0..i]), std.text.from_utf8_lossy(raw[i + 1u64..raw.len]))
+        }
+    }
+    (target.clone(), "")
+}
+
+/// Builds the target string for the catch-all route from the request path and query.
+priv fn request_target(req: http.Request) -> str {
+    let path: str = std.bytes.to_str(req.path()) ?? "/"
+    let q: str = std.bytes.to_str(req.query()) ?? ""
+    if q.len() == 0u64 { path } else { "${path}?${q}" }
+}
+
+fn in_req_of(req: http.Request, started_ns: u64) -> InReq {
+    let target: str = request_target(req)
+    let (path, query): (str, str) = split_target(target)
+    let method: str = "GET"
+    match req.method() {
+        .Get => method = "GET".clone(),
+        .Post => method = "POST".clone(),
+        .Put => method = "PUT".clone(),
+        .Delete => method = "DELETE".clone(),
+        .Patch => method = "PATCH".clone(),
+        .Head => method = "HEAD".clone(),
+        .Options => method = "OPTIONS".clone(),
+        _ => method = "GET".clone(),
+    }
+    let body: Vec<u8> = Vec.with_capacity<u8>(req.body_bytes().len)
+    let raw: [u8] = req.body_bytes()
+    for i in 0..raw.len { body.push(raw[i]) }
+    InReq {
+        method,
+        path,
+        query,
+        bearer: req.bearer(),
+        client: req.header("X-Forwarded-For") ?? "anon",
+        content_type: req.header("Content-Type") ?? "",
+        body,
+        started_ns,
+    }
+}
+
+/// Turns a pipeline response into an `http.Response` with the gateway's standard headers.
+fn http_response(out: OutResp, latency_ns: u64) -> http.Response {
+    let resp: http.Response = http.Response.text(out.status, out.body.clone()).with_content_type(out.content_type.clone())
+    let r1: http.Response = resp
+        .with_header("X-Cache", out.cache.clone())
+        .with_header("X-Request-Id", out.request_id.clone())
+        .with_header("X-Route", out.route.clone())
+        .with_header("X-Latency-Us", "${latency_ns / 1000u64}")
+    let r2: http.Response = match out.limit_remaining {
+        .Some(n) => r1.with_header("X-RateLimit-Remaining", "${n}"),
+        .None => r1,
+    }
+    let r3: http.Response = match out.limit {
+        .Some(n) => r2.with_header("X-RateLimit-Limit", "${n}"),
+        .None => r2,
+    }
+    match out.retry_after_ms {
+        .Some(ms) => r3.with_header("Retry-After", "${ms / 1000u64 + 1u64}"),
+        .None => r3,
+    }
+}
+
+/// Waits for a coalesced flight to land in the cache (polls `peek`), up to ~3 s.
+fn wait_for_leader(gw: std.sync.Shared<std.sync.Mutex<GatewayState>>, cache_key: str, request_id: str, route: str, started_ns: u64) -> Step needs { http.Client } {
+    let tries: u64 = 0u64
+    loop {
+        if tries >= 600u64 { break }
+        let now: u64 = std.perf.now_ns()
+        let step: Step = std.sync.Shared.with_mutex(gw, { mut g => g.poll_cache(cache_key.clone(), request_id.clone(), route.clone(), started_ns, now) })
+        match step {
+            .Wait { .. } => {
+                let gate: std.sync.WaitFlag = std.sync.WaitFlag.new()
+                let _ = gate.wait_timeout(5_000_000u64)
+                std.sync.WaitFlag.close(gate)
+                tries = tries + 1u64
+            }
+            other => return other,
+        }
+    }
+    .Wait { cache_key: cache_key.clone(), request_id: request_id.clone(), route: route.clone() }
+}
+
+fn run_pipeline(gw: std.sync.Shared<std.sync.Mutex<GatewayState>>, req: http.Request, started_ns: u64) -> http.Response needs { http.Client, std.sys.Clock } {
+    let now_ns: u64 = std.perf.now_ns()
+    let now_s: i64 = std.time.wall_ns() / 1_000_000_000i64
+    let inreq: InReq = in_req_of(req, started_ns)
+    let step: Step = std.sync.Shared.with_mutex(gw, { mut g => g.begin(inreq, now_ns, now_s) })
+    match step {
+        .Reply(out) => {
+            let done: u64 = std.perf.now_ns()
+            return http_response(out, done - started_ns)
+        }
+        .Wait { cache_key, request_id, route } => {
+            let inner_step: Step = wait_for_leader(gw, cache_key.clone(), request_id.clone(), route.clone(), started_ns)
+            match inner_step {
+                .Reply(out) => {
+                    let done: u64 = std.perf.now_ns()
+                    return http_response(out, done - started_ns)
+                }
+                .Proxy(plan) => {
+                    // The leader finished without caching: proxy ourselves.
+                    step = .Proxy(plan)
+                }
+                .Wait { .. } => {
+                    return http.Response.error_json(504u16, "singleflight_timeout", "coalesced upstream call did not finish in time")
+                }
+            }
+        }
+        .Proxy(_) => ()
+    }
+    let plan: ProxyPlan = match step {
+        .Proxy(p) => p,
+        _ => return http.Response.error_json(500u16, "internal_error", "unexpected pipeline state"),
+    }
+    let outcome: UpstreamOutcome = call_upstream(plan.clone())
+    let done_ns: u64 = std.perf.now_ns()
+    let out: OutResp = std.sync.Shared.with_mutex(gw, { mut g => g.finish(plan, outcome, done_ns) })
+    http_response(out, done_ns - started_ns)
+}
+
+fn make_gateway_state(move cfg: GatewayConfig) -> std.sync.Shared<std.sync.Mutex<GatewayState>> {
+    std.sync.Shared.new_mutex<GatewayState>(GatewayState.new(move cfg, std.perf.now_ns()))
+}
+
+/// `http.App` layer: admin API, dashboard and the proxy catch-all.
+pub layer Gateway(move cfg: GatewayConfig): http.App needs { http.Client, std.sys.Clock } {
+    let gw: std.sync.Shared<std.sync.Mutex<GatewayState>> = make_gateway_state(move cfg)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let eps: Vec<http.Endpoint> = endpoints()
+        for i in 0..eps.len() {
+            b.add(eps[i].method, eps[i].path.clone(), i.to_u32())?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        let started: u64 = std.perf.now_ns()
+        let rid: u32 = req.route_id()
+        match rid {
+            ROUTE_INDEX => http.Response.text(200u16, INDEX_HTML.clone()).with_content_type("text/html; charset=utf-8"),
+            ROUTE_STATS => {
+                let now: u64 = std.perf.now_ns()
+                let body: str = std.sync.Shared.with_mutex(gw, { g => g.stats_json(now) })
+                http.Response.text(200u16, body).with_content_type("application/json").with_header("X-Request-Id", "admin-stats")
+            }
+            ROUTE_ROUTES => {
+                let body: str = std.sync.Shared.with_mutex(gw, { g => g.routes_json() })
+                http.Response.text(200u16, body).with_content_type("application/json")
+            }
+            ROUTE_CACHE_CLEAR => {
+                let n: u64 = std.sync.Shared.with_mutex(gw, { mut g => g.clear_cache() })
+                http.Response.text(200u16, "{\"cleared\":${n}}").with_content_type("application/json")
+            }
+            ROUTE_HEALTH => {
+                let now: u64 = std.perf.now_ns()
+                let (routes_n, uptime_ms): (u64, u64) = std.sync.Shared.with_mutex(gw, { g =>
+                    (g.cfg.routes.len(), if now > g.start_ns { (now - g.start_ns) / 1_000_000u64 } else { 0u64 })
+                })
+                http.Response.json(200u16, HealthBody { ok: true, service: "bloodapi".clone(), routes: routes_n, uptime_ms })
+            }
+            ROUTE_PROXY | ROUTE_PROXY_POST | ROUTE_PROXY_PUT | ROUTE_PROXY_DELETE | ROUTE_PROXY_PATCH => {
+                // /api/echo is the built-in test upstream (no external socket needed).
+                let target: str = request_target(req)
+                let path: str = split_target(target).0
+                if path == "/api/echo" {
+                    return echo_response(req, started)
+                }
+                run_pipeline(gw, req, started)
+            }
+            _ => http.Response.error_json(404u16, "not_found", "route not found"),
+        }
+    }
+}
+
+/// `POST /api/echo` (and `GET /api/echo`): echoes method, path, query, headers of interest and
+/// body back as JSON. Used as the in-binary upstream and for the dashboard "try it" panel.
+fn echo_response(req: http.Request, started: u64) -> http.Response {
+    let target: str = request_target(req)
+    let (path, query): (str, str) = split_target(target)
+    let body: str = std.bytes.to_str(req.body_bytes()) ?? ""
+    let b: std.text.Builder = std.text.Builder.with_capacity(256u64 + body.len())
+    b.push_str("{\"ok\":true,\"method\":\"")
+    b.push_str(method_name(req.method()))
+    b.push_str("\",\"path\":\"")
+    b.push_str(json_escape(path))
+    b.push_str("\",\"query\":\"")
+    b.push_str(json_escape(query))
+    b.push_str("\",\"echo\":\"")
+    b.push_str(json_escape(body))
+    b.push_str("\",\"ts_us\":")
+    b.push_u64(started / 1000u64)
+    b.push_str("}")
+    http.Response.text(200u16, b.finish())
+        .with_content_type("application/json")
+        .with_header("X-Cache", "BYPASS")
+        .with_header("X-Request-Id", "echo")
+}
+
+priv fn method_name(m: http.Method) -> str {
+    match m {
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+        .Patch => "PATCH",
+        .Options => "OPTIONS",
+        .Connect => "CONNECT",
+        .Trace => "TRACE",
+        .Query => "QUERY",
+    }
+}
+
+/// In-process benchmark configuration used by `main.blood`'s `bench` subcommand: a route table
+/// of one synthetic route whose upstream is unreachable (the bench proxies through a stub).
+pub fn bench_config() -> GatewayConfig {
+    GatewayConfig {
+        secret: "bench-secret".clone(),
+        routes: [
+            RouteConfig {
+                prefix: "/api/".clone(),
+                upstream: "http://127.0.0.1:9".clone(),
+                strip_prefix: true,
+                auth: true,
+                limit_rps: 50_000u64,
+                cache_ttl_ms: 60_000i64,
+                breaker: false,
+            },
+        ],
+    }
+}

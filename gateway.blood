@@ -438,8 +438,9 @@ pub fn GatewayState.finish(mut g: GatewayState, plan: ProxyPlan, outcome: Upstre
 
 /// A waiter re-checking the cache after another request's flight landed.
 pub fn GatewayState.poll_cache(mut g: GatewayState, cache_key: str, request_id: str, route: str, started_ns: u64, now_ns: u64) -> Step {
-    match g.cache.get(cache_key, now_ns) {
+    match g.cache.peek(cache_key, now_ns) {
         .Some(hit) => {
+            g.cache.note_hit()
             g.metrics.note_cache_hit()
             let latency: u64 = if now_ns > started_ns { now_ns - started_ns } else { 0u64 }
             g.metrics.record(route.clone(), hit.status, latency, hit.body.len())

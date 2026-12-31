@@ -1,0 +1,183 @@
+namespace blood_api
+
+priv const API_TEST_SECRET: str = "test-secret"
+
+priv fn api_test_config() -> GatewayConfig {
+    GatewayConfig {
+        secret: API_TEST_SECRET.clone(),
+        routes: [
+            RouteConfig {
+                prefix: "/svc/".clone(),
+                upstream: "http://upstream.test/api".clone(),
+                strip_prefix: true,
+                auth: true,
+                limit_rps: 3u64,
+                cache_ttl_ms: 60_000i64,
+                breaker: true,
+                failure_threshold: 2u64,
+                cooldown_ms: 60_000u64,
+            },
+            RouteConfig {
+                prefix: "/brk/".clone(),
+                upstream: "http://upstream.test/fail".clone(),
+                strip_prefix: true,
+                auth: false,
+                limit_rps: 0u64,
+                cache_ttl_ms: 0i64,
+                breaker: true,
+                failure_threshold: 2u64,
+                cooldown_ms: 60_000u64,
+            },
+            RouteConfig {
+                prefix: "/plain/".clone(),
+                upstream: "http://upstream.test/plain".clone(),
+                strip_prefix: true,
+                auth: false,
+                limit_rps: 0u64,
+                cache_ttl_ms: 0i64,
+                breaker: false,
+            },
+        ],
+    }
+}
+
+priv fn token_for(sub: str) -> str {
+    let payload: str = "{\"sub\":\"${sub}\",\"iss\":\"bloodapi\",\"aud\":\"gateway\",\"exp\":4102444800}"
+    jwt_sign(API_TEST_SECRET, "{\"alg\":\"HS256\",\"typ\":\"JWT\"}", payload)
+}
+
+priv fn auth_header(sub: str) -> str {
+    "Authorization: Bearer ${token_for(sub)}\r\n"
+}
+
+test "http: dashboard, health, routes and stats" {
+    provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), Gateway(move api_test_config()) } {
+        let page: http.Response = http.call(.Get, "/")
+        assert page.status == 200u16
+        assert page.content_type.starts_with("text/html")
+        let health: http.Response = http.call(.Get, "/api/health")
+        assert health.status == 200u16
+        assert std.text.contains(std.text.from_utf8_lossy(health.body.as_bytes()), "\"ok\":true")
+        let routes: http.Response = http.call(.Get, "/api/routes")
+        assert routes.status == 200u16
+        assert std.text.contains(std.text.from_utf8_lossy(routes.body.as_bytes()), "\"count\":3")
+        let stats: http.Response = http.call(.Get, "/api/stats")
+        assert stats.status == 200u16
+        let sb: str = std.text.from_utf8_lossy(stats.body.as_bytes())
+        assert std.text.contains(sb, "\"metrics\"")
+        assert std.text.contains(sb, "\"cache\"")
+        assert std.text.contains(sb, "\"breakers\"")
+        assert std.text.contains(sb, "\"limiters\"")
+    }
+}
+
+test "http: proxy requires a token and serves MISS then HIT" {
+    provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), Gateway(move api_test_config()) } {
+        http.ClientStubCtrl.on_get("/api/items", 200, "{\"items\":[1,2,3]}")
+
+        let denied: http.Response = http.call(.Get, "/svc/items")
+        assert denied.status == 401u16
+        assert denied.header("X-Cache") == .Some("BYPASS")
+        let body: str = std.text.from_utf8_lossy(denied.body.as_bytes())
+        assert std.text.contains(body, "missing_token")
+
+        let bad: http.Response = http.call(.Get, "/svc/items", "Authorization: Bearer nope.nope.nope\r\n")
+        assert bad.status == 401u16
+        let bad_body: str = std.text.from_utf8_lossy(bad.body.as_bytes())
+        assert std.text.contains(bad_body, "jwt_")
+
+        let ok: http.Response = http.call(.Get, "/svc/items", auth_header("user-1"))
+        assert ok.status == 200u16
+        assert ok.header("X-Cache") == .Some("MISS")
+        assert ok.header("X-Request-Id") is .Some(_)
+        assert ok.header("X-RateLimit-Remaining") == .Some("2")
+        assert std.text.contains(std.text.from_utf8_lossy(ok.body.as_bytes()), "\"items\":[1,2,3]")
+
+        let hit: http.Response = http.call(.Get, "/svc/items", auth_header("user-1"))
+        assert hit.status == 200u16
+        assert hit.header("X-Cache") == .Some("HIT")
+        assert std.text.contains(std.text.from_utf8_lossy(hit.body.as_bytes()), "\"items\":[1,2,3]")
+
+        // The stub saw exactly one upstream call for both responses.
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "http: rate limit returns 429 with Retry-After after the burst" {
+    provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), Gateway(move api_test_config()) } {
+        http.ClientStubCtrl.on_post("/api/orders", 201, "{\"created\":true}")
+        assert http.call(.Post, "/svc/orders", "${auth_header("u")}Content-Type: application/json\r\n", "{}").status == 201u16
+        assert http.call(.Post, "/svc/orders", "${auth_header("u")}Content-Type: application/json\r\n", "{}").status == 201u16
+        assert http.call(.Post, "/svc/orders", "${auth_header("u")}Content-Type: application/json\r\n", "{}").status == 201u16
+        let limited: http.Response = http.call(.Post, "/svc/orders", "${auth_header("u")}Content-Type: application/json\r\n", "{}")
+        assert limited.status == 429u16
+        assert limited.header("Retry-After") is .Some(_)
+        assert limited.header("X-RateLimit-Remaining") == .Some("0")
+        let lb: str = std.text.from_utf8_lossy(limited.body.as_bytes())
+        assert std.text.contains(lb, "rate_limited")
+        // A different principal has its own bucket.
+        let other: http.Response = http.call(.Post, "/svc/orders", "${auth_header("u2")}Content-Type: application/json\r\n", "{}")
+        assert other.status == 201u16
+    }
+}
+
+test "http: breaker opens after upstream 5xx and answers 503" {
+    provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), Gateway(move api_test_config()) } {
+        http.ClientStubCtrl.on_get("/fail/a", 500, "{\"err\":true}")
+        let r1: http.Response = http.call(.Get, "/brk/a")
+        assert r1.status == 500u16
+        let r2: http.Response = http.call(.Get, "/brk/a")
+        assert r2.status == 500u16
+        let r3: http.Response = http.call(.Get, "/brk/a")
+        assert r3.status == 503u16
+        let b: str = std.text.from_utf8_lossy(r3.body.as_bytes())
+        assert std.text.contains(b, "breaker_open")
+        let stats: http.Response = http.call(.Get, "/api/stats")
+        let sb: str = std.text.from_utf8_lossy(stats.body.as_bytes())
+        assert std.text.contains(sb, "\"breaker_open\":1")
+        assert std.text.contains(sb, "\"state\":\"open\"")
+    }
+}
+
+test "http: transport failure is a 502 and unknown routes are 404" {
+    provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), Gateway(move api_test_config()) } {
+        // No stub route registered for /plain/x: Client.Stub fails with Transport.
+        let r: http.Response = http.call(.Get, "/plain/x")
+        assert r.status == 502u16
+        assert std.text.contains(std.text.from_utf8_lossy(r.body.as_bytes()), "upstream_unreachable")
+        let nf: http.Response = http.call(.Get, "/nothing/here")
+        assert nf.status == 404u16
+        assert std.text.contains(std.text.from_utf8_lossy(nf.body.as_bytes()), "not_found")
+        let echo: http.Response = http.call(.Post, "/api/echo?x=1", "Content-Type: text/plain\r\n", "hello")
+        assert echo.status == 200u16
+        let eb: str = std.text.from_utf8_lossy(echo.body.as_bytes())
+        assert std.text.contains(eb, "\"echo\":\"hello\"")
+        assert std.text.contains(eb, "\"query\":\"x=1\"")
+        assert std.text.contains(eb, "\"method\":\"POST\"")
+    }
+}
+
+test "http: cache clear resets entries and stats counters" {
+    provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), Gateway(move api_test_config()) } {
+        http.ClientStubCtrl.on_get("/api/c", 200, "{\"c\":1}")
+        assert http.call(.Get, "/svc/c", auth_header("u")).status == 200u16
+        let stats1: http.Response = http.call(.Get, "/api/stats")
+        assert std.text.contains(std.text.from_utf8_lossy(stats1.body.as_bytes()), "\"entries\":1")
+        let cleared: http.Response = http.call(.Post, "/api/cache/clear")
+        assert cleared.status == 200u16
+        assert std.text.contains(std.text.from_utf8_lossy(cleared.body.as_bytes()), "\"cleared\":1")
+        let stats2: http.Response = http.call(.Get, "/api/stats")
+        assert std.text.contains(std.text.from_utf8_lossy(stats2.body.as_bytes()), "\"entries\":0")
+        let after: http.Response = http.call(.Get, "/svc/c", auth_header("u"))
+        assert after.header("X-Cache") == .Some("MISS")
+    }
+}
+
+test "ratelimit: shared wrapper serializes takes" {
+    let sl: SharedLimiter = SharedLimiter.new(2u64, 5u64, 10u64)
+    let t: u64 = 1_000_000_000u64
+    assert sl.take("x", 1u64, t).allowed
+    assert sl.take("x", 1u64, t).allowed
+    assert !sl.take("x", 1u64, t).allowed
+    sl.close()
+}

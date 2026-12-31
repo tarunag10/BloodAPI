@@ -1,0 +1,5 @@
+namespace blood_api
+
+pub const INDEX_HTML: str = r###"<!doctype html>
+<html><head><meta charset="utf-8"><title>BloodAPI</title></head><body><h1>BloodAPI</h1></body></html>
+"###

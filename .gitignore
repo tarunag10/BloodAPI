@@ -2,3 +2,6 @@ app
 eval_app
 desktop/desktop-app
 .blood/
+bloodapi
+blood_api
+*.o
