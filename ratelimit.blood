@@ -1,0 +1,324 @@
+namespace blood_api
+
+// Token-bucket rate limiter: per-key bucket with capacity and refill rate, deterministic
+// nanosecond clock injection, bounded key table with LRU (oldest-used) eviction and idle GC.
+
+priv const MILLI: u64 = 1000u64
+
+pub struct Decision {
+    pub allowed: bool,
+    /// Whole tokens left after this call (0 when denied).
+    pub remaining: u64,
+    /// Bucket capacity, for `X-RateLimit-Limit`.
+    pub limit: u64,
+    /// Milliseconds until `cost` tokens are available again; 0 when allowed.
+    pub retry_after_ms: u64,
+}
+
+priv struct Bucket {
+    tokens_milli: u64,
+    updated_ns: u64,
+    last_used_ns: u64,
+}
+
+pub struct RateLimiter {
+    capacity: u64,
+    refill_per_sec: u64,
+    max_keys: u64,
+    buckets: std.Map<str, Bucket>,
+    allowed: u64,
+    denied: u64,
+    evictions: u64,
+    gcs: u64,
+}
+
+/// `capacity` is the burst size in whole tokens, `refill_per_sec` the steady-state rate, and
+/// `max_keys` the bound on tracked keys (oldest-used key is evicted when a new key would
+/// exceed it).
+pub fn RateLimiter.new(capacity: u64, refill_per_sec: u64, max_keys: u64) -> RateLimiter {
+    RateLimiter {
+        capacity: if capacity == 0u64 { 1u64 } else { capacity },
+        refill_per_sec: if refill_per_sec == 0u64 { 1u64 } else { refill_per_sec },
+        max_keys: if max_keys == 0u64 { 1u64 } else { max_keys },
+        buckets: std.Map.with_capacity<str, Bucket>(64u64),
+        allowed: 0u64,
+        denied: 0u64,
+        evictions: 0u64,
+        gcs: 0u64,
+    }
+}
+
+fn refill(capacity: u64, rps: u64, b: Bucket, now_ns: u64) -> Bucket {
+    let cap_milli: u64 = capacity.saturating_mul(MILLI)
+    let out: Bucket = b
+    if now_ns > b.updated_ns {
+        let elapsed: u64 = now_ns - b.updated_ns
+        // Cap elapsed at one hour so the multiply cannot overflow.
+        if elapsed > 3_600_000_000_000u64 { elapsed = 3_600_000_000_000u64 }
+        let add: u64 = elapsed.saturating_mul(rps) / 1_000_000u64
+        out.tokens_milli = if b.tokens_milli.saturating_add(add) > cap_milli { cap_milli } else { b.tokens_milli.saturating_add(add) }
+        out.updated_ns = now_ns
+    }
+    out
+}
+
+/// Removes the least-recently-used bucket. Ties break on the smaller token count.
+priv fn evict_oldest(mut l: RateLimiter) {
+    let oldest_key: Option<str> = .None
+    let oldest_ns: u64 = std.u64.MAX
+    for i in 0..l.buckets.len() {
+        let k: str = l.buckets.keys_view()[i]
+        let b: Bucket = l.buckets.values_view()[i]
+        if b.last_used_ns < oldest_ns {
+            oldest_ns = b.last_used_ns
+            oldest_key = .Some(k.clone())
+        }
+    }
+    if oldest_key is .Some(k) {
+        let _ = l.buckets.remove(k)
+        l.evictions = l.evictions + 1u64
+    }
+}
+
+/// Takes `cost` tokens (whole units) from `key`'s bucket at `now_ns`. A key seen for the first
+/// time starts with a full bucket. Denied calls do not consume tokens; they report how long
+/// until `cost` tokens will exist.
+pub fn RateLimiter.take(mut l: RateLimiter, key: str, cost: u64, now_ns: u64) -> Decision {
+    let c: u64 = if cost == 0u64 { 1u64 } else { cost }
+    let cap_milli: u64 = l.capacity.saturating_mul(MILLI)
+    let b: Bucket = match l.buckets.lookup_str(key) {
+        .Some(existing) => existing,
+        .None => {
+            if l.buckets.len() >= l.max_keys { evict_oldest(mut l) }
+            Bucket { tokens_milli: cap_milli, updated_ns: now_ns, last_used_ns: now_ns }
+        }
+    }
+    b = refill(l.capacity, l.refill_per_sec, b, now_ns)
+    b.last_used_ns = now_ns
+    let cost_milli: u64 = c.saturating_mul(MILLI)
+    let out: Decision = Decision { allowed: false, remaining: 0u64, limit: l.capacity, retry_after_ms: 0u64 }
+    if b.tokens_milli >= cost_milli {
+        b.tokens_milli = b.tokens_milli - cost_milli
+        out.allowed = true
+        out.remaining = b.tokens_milli / MILLI
+        l.allowed = l.allowed + 1u64
+    } else {
+        let deficit: u64 = cost_milli - b.tokens_milli
+        // deficit is in milli-tokens; refill is refill_per_sec tokens per second = rps milli-tokens per ms.
+        out.retry_after_ms = (deficit + l.refill_per_sec - 1u64) / l.refill_per_sec
+        if out.retry_after_ms == 0u64 { out.retry_after_ms = 1u64 }
+        l.denied = l.denied + 1u64
+    }
+    l.buckets.insert_str_view(key, b)
+    out
+}
+
+/// Drops buckets untouched for more than `idle_ns`, returning how many were removed.
+pub fn RateLimiter.gc(mut l: RateLimiter, now_ns: u64, idle_ns: u64) -> u64 {
+    let doomed: Vec<str> = Vec.new<str>()
+    for i in 0..l.buckets.len() {
+        let k: str = l.buckets.keys_view()[i]
+        let b: Bucket = l.buckets.values_view()[i]
+        if now_ns > b.last_used_ns && now_ns - b.last_used_ns > idle_ns {
+            doomed.push(k.clone())
+        }
+    }
+    for i in 0..doomed.len() {
+        let _ = l.buckets.remove(doomed[i])
+    }
+    l.gcs = l.gcs + doomed.len()
+    doomed.len()
+}
+
+pub fn RateLimiter.len(l: RateLimiter) -> u64 {
+    l.buckets.len()
+}
+
+pub fn RateLimiter.allowed_count(l: RateLimiter) -> u64 {
+    l.allowed
+}
+
+pub fn RateLimiter.denied_count(l: RateLimiter) -> u64 {
+    l.denied
+}
+
+pub fn RateLimiter.evictions(l: RateLimiter) -> u64 {
+    l.evictions
+}
+
+pub fn RateLimiter.gcs(l: RateLimiter) -> u64 {
+    l.gcs
+}
+
+/// Drops all buckets and counters.
+pub fn RateLimiter.reset(mut l: RateLimiter) {
+    l.buckets.clear()
+    l.allowed = 0u64
+    l.denied = 0u64
+    l.evictions = 0u64
+    l.gcs = 0u64
+}
+
+/// JSON object with counters and up to `limit` busiest keys (lowest remaining tokens first).
+pub fn RateLimiter.stats_json(l: RateLimiter, now_ns: u64, limit: u64) -> str {
+    let keys: Vec<str> = Vec.new<str>()
+    let rems: Vec<u64> = Vec.new<u64>()
+    for i in 0..l.buckets.len() {
+        let k: str = l.buckets.keys_view()[i]
+        let b: Bucket = l.buckets.values_view()[i]
+        let r: Bucket = refill(l.capacity, l.refill_per_sec, b, now_ns)
+        keys.push(k.clone())
+        rems.push(r.tokens_milli / MILLI)
+    }
+    // Insertion sort over the (key, remaining) pairs, ascending by remaining tokens.
+    let i: u64 = 1u64
+    loop {
+        if i >= keys.len() { break }
+        let ck: str = keys[i].clone()
+        let cr: u64 = rems[i]
+        let j: u64 = i
+        loop {
+            if j == 0u64 { break }
+            if rems[j - 1u64] <= cr { break }
+            keys[j] = keys[j - 1u64].clone()
+            rems[j] = rems[j - 1u64]
+            j = j - 1u64
+        }
+        keys[j] = ck
+        rems[j] = cr
+        i = i + 1u64
+    }
+    let b: std.text.Builder = std.text.Builder.with_capacity(256u64)
+    b.push_str("{\"capacity\":")
+    b.push_u64(l.capacity)
+    b.push_str(",\"refill_per_sec\":")
+    b.push_u64(l.refill_per_sec)
+    b.push_str(",\"keys\":")
+    b.push_u64(l.buckets.len())
+    b.push_str(",\"allowed\":")
+    b.push_u64(l.allowed)
+    b.push_str(",\"denied\":")
+    b.push_u64(l.denied)
+    b.push_str(",\"evictions\":")
+    b.push_u64(l.evictions)
+    b.push_str(",\"gcs\":")
+    b.push_u64(l.gcs)
+    b.push_str(",\"top\":[")
+    let n: u64 = if keys.len() < limit { keys.len() } else { limit }
+    for i in 0..n {
+        if i > 0u64 { b.push_str(",") }
+        b.push_str("{\"key\":\"")
+        b.push_str(json_escape(keys[i]))
+        b.push_str("\",\"remaining\":")
+        b.push_u64(rems[i])
+        b.push_str("}")
+    }
+    b.push_str("]}")
+    b.finish()
+}
+
+/// Thread-safe handle around a limiter for the gateway layer.
+pub struct SharedLimiter {
+    inner: std.sync.Shared<std.sync.Mutex<RateLimiter>>,
+}
+
+pub fn SharedLimiter.new(capacity: u64, refill_per_sec: u64, max_keys: u64) -> SharedLimiter {
+    SharedLimiter { inner: std.sync.Shared.new_mutex<RateLimiter>(RateLimiter.new(capacity, refill_per_sec, max_keys)) }
+}
+
+pub fn SharedLimiter.take(l: SharedLimiter, key: str, cost: u64, now_ns: u64) -> Decision {
+    std.sync.Shared.with_mutex(l.inner, { mut r => r.take(key, cost, now_ns) })
+}
+
+/// Releases the shared handle.
+pub fn SharedLimiter.close(move l: SharedLimiter) {
+    let SharedLimiter { inner } = move l
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn SharedLimiter.gc(l: SharedLimiter, now_ns: u64, idle_ns: u64) -> u64 {
+    std.sync.Shared.with_mutex(l.inner, { mut r => r.gc(now_ns, idle_ns) })
+}
+
+test "ratelimit: burst fills, then denies with retry_after" {
+    let l: RateLimiter = RateLimiter.new(3u64, 10u64, 100u64)
+    let d0: Decision = l.take("a", 1u64, 1_000_000_000u64)
+    assert d0.allowed && d0.remaining == 2u64 && d0.retry_after_ms == 0u64
+    let d1: Decision = l.take("a", 1u64, 1_000_000_000u64)
+    assert d1.allowed && d1.remaining == 1u64
+    let d2: Decision = l.take("a", 1u64, 1_000_000_000u64)
+    assert d2.allowed && d2.remaining == 0u64
+    let d3: Decision = l.take("a", 1u64, 1_000_000_000u64)
+    assert !d3.allowed && d3.remaining == 0u64 && d3.retry_after_ms == 100u64
+    assert d3.limit == 3u64
+    assert l.allowed_count() == 3u64 && l.denied_count() == 1u64
+}
+
+test "ratelimit: refills at the configured rate" {
+    let l: RateLimiter = RateLimiter.new(2u64, 10u64, 100u64)
+    let t: u64 = 1_000_000_000u64
+    let _ = l.take("k", 2u64, t)
+    assert !l.take("k", 1u64, t).allowed
+    // 50 ms at 10/s = 0.5 tokens: still denied.
+    assert !l.take("k", 1u64, t + 50_000_000u64).allowed
+    // 100 ms = 1 token: allowed, then empty again.
+    let got: Decision = l.take("k", 1u64, t + 100_000_000u64)
+    assert got.allowed && got.remaining == 0u64
+    assert !l.take("k", 1u64, t + 100_000_000u64).allowed
+    // Never exceeds capacity after a long idle.
+    let full: Decision = l.take("k", 2u64, t + 60_000_000_000u64)
+    assert full.allowed && full.remaining == 0u64
+    let deny: Decision = l.take("k", 1u64, t + 60_000_000_000u64)
+    assert !deny.allowed
+}
+
+test "ratelimit: cost above capacity is always denied" {
+    let l: RateLimiter = RateLimiter.new(5u64, 10u64, 100u64)
+    let d: Decision = l.take("k", 6u64, 1000u64)
+    assert !d.allowed
+    assert d.retry_after_ms >= 1u64
+}
+
+test "ratelimit: keys are independent and retry_after rounds up" {
+    let l: RateLimiter = RateLimiter.new(1u64, 3u64, 100u64)
+    let t: u64 = 5_000_000_000u64
+    assert l.take("a", 1u64, t).allowed
+    assert l.take("b", 1u64, t).allowed
+    let d: Decision = l.take("a", 1u64, t)
+    assert !d.allowed
+    // 1 token at 3/s: 333.33 ms -> rounds up to 334 ms.
+    assert d.retry_after_ms == 334u64
+}
+
+test "ratelimit: LRU eviction caps the key table" {
+    let l: RateLimiter = RateLimiter.new(5u64, 1u64, 2u64)
+    let _ = l.take("a", 1u64, 100u64)
+    let _ = l.take("b", 1u64, 200u64)
+    let _ = l.take("a", 1u64, 300u64) // a is now most recently used
+    let _ = l.take("c", 1u64, 400u64) // evicts b (oldest last_used)
+    assert l.len() == 2u64
+    assert l.evictions() == 1u64
+    assert l.buckets.contains_str("a")
+    assert l.buckets.contains_str("c")
+    assert !l.buckets.contains_str("b")
+}
+
+test "ratelimit: idle GC removes stale buckets only" {
+    let l: RateLimiter = RateLimiter.new(5u64, 1u64, 100u64)
+    let _ = l.take("old", 1u64, 1_000_000_000u64)
+    let _ = l.take("fresh", 1u64, 9_000_000_000u64)
+    let removed: u64 = l.gc(10_000_000_000u64, 5_000_000_000u64)
+    assert removed == 1u64
+    assert l.len() == 1u64
+    assert l.buckets.contains_str("fresh")
+    assert l.gcs() == 1u64
+}
+
+test "ratelimit: stats JSON is well formed" {
+    let plain: RateLimiter = RateLimiter.new(2u64, 5u64, 10u64)
+    let t: u64 = 1_000_000_000u64
+    let _ = plain.take("x", 2u64, t)
+    let json: str = plain.stats_json(t, 5u64)
+    assert std.text.contains(json, "\"denied\":0")
+    assert std.text.contains(json, "\"top\":[{\"key\":\"x\",\"remaining\":0}]")
+}

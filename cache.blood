@@ -1,0 +1,344 @@
+namespace blood_api
+
+// LRU + TTL response cache with a byte budget. Entries are keyed by method+path+query,
+// carry a full small HTTP response, and expire against an injected nanosecond clock.
+
+pub struct CachedResponse {
+    pub status: u16,
+    pub content_type: str,
+    pub body: str,
+    pub age_ns: u64,
+}
+
+priv struct Entry {
+    status: u16,
+    content_type: str,
+    body: str,
+    bytes: u64,
+    expires_ns: u64,
+    last_used_ns: u64,
+}
+
+pub struct ResponseCache {
+    entries: std.Map<str, Entry>,
+    total_bytes: u64,
+    max_bytes: u64,
+    max_entries: u64,
+    default_ttl_ms: u64,
+    hits: u64,
+    misses: u64,
+    puts: u64,
+    evictions: u64,
+    expired: u64,
+    cleared: u64,
+}
+
+/// `max_bytes` bounds the sum of cached body bytes plus a 64-byte per-entry overhead,
+/// `max_entries` bounds the key count, and `default_ttl_ms` is used when a put passes 0.
+pub fn ResponseCache.new(max_bytes: u64, max_entries: u64, default_ttl_ms: u64) -> ResponseCache {
+    ResponseCache {
+        entries: std.Map.with_capacity<str, Entry>(64u64),
+        total_bytes: 0u64,
+        max_bytes: if max_bytes == 0u64 { 1u64 } else { max_bytes },
+        max_entries: if max_entries == 0u64 { 1u64 } else { max_entries },
+        default_ttl_ms,
+        hits: 0u64,
+        misses: 0u64,
+        puts: 0u64,
+        evictions: 0u64,
+        expired: 0u64,
+        cleared: 0u64,
+    }
+}
+
+priv fn entry_cost(key: str, body: str) -> u64 {
+    key.len() + body.len() + 64u64
+}
+
+/// Returns the live cached response for `key` and marks it most-recently-used, or `None`.
+/// An entry whose `expires_ns <= now_ns` is dropped and counted as expired.
+pub fn ResponseCache.get(mut c: ResponseCache, key: str, now_ns: u64) -> Option<CachedResponse> {
+    let found: Option<Entry> = c.entries.lookup_str(key)
+    match found {
+        .None => {
+            c.misses = c.misses + 1u64
+            .None
+        }
+        .Some(e) => {
+            if e.expires_ns <= now_ns {
+                let _ = c.entries.remove(key)
+                if c.total_bytes >= e.bytes { c.total_bytes = c.total_bytes - e.bytes } else { c.total_bytes = 0u64 }
+                c.expired = c.expired + 1u64
+                c.misses = c.misses + 1u64
+                return .None
+            }
+            let aged: Entry = Entry {
+                status: e.status,
+                content_type: e.content_type.clone(),
+                body: e.body.clone(),
+                bytes: e.bytes,
+                expires_ns: e.expires_ns,
+                last_used_ns: now_ns,
+            }
+            c.entries.insert_str_view(key, aged)
+            c.hits = c.hits + 1u64
+            .Some(CachedResponse {
+                status: e.status,
+                content_type: e.content_type,
+                body: e.body,
+                age_ns: if now_ns > e.last_used_ns { now_ns - e.last_used_ns } else { 0u64 },
+            })
+        }
+    }
+}
+
+/// Removes the least-recently-used entry (smallest `last_used_ns`), returning the bytes freed.
+priv fn evict_lru(mut c: ResponseCache, keep: str) -> u64 {
+    let victim: Option<str> = .None
+    let victim_ns: u64 = std.u64.MAX
+    for i in 0..c.entries.len() {
+        let k: str = c.entries.keys_view()[i]
+        let e: Entry = c.entries.values_view()[i]
+        if std.text.cmp(k, keep) == .Equal { continue }
+        if e.last_used_ns <= victim_ns {
+            victim_ns = e.last_used_ns
+            victim = .Some(k.clone())
+        }
+    }
+    match victim {
+        .Some(k) => {
+            let freed: u64 = match c.entries.remove(k) {
+                .Some(e) => e.bytes,
+                .None => 0u64,
+            }
+            if c.total_bytes >= freed { c.total_bytes = c.total_bytes - freed } else { c.total_bytes = 0u64 }
+            c.evictions = c.evictions + 1u64
+            freed
+        }
+        .None => 0u64,
+    }
+}
+
+/// Stores `body` under `key` with a TTL of `ttl_ms` (0 uses the cache default; a negative value
+/// or a default of 0 means "do not store"). Returns whether the response is now cached. Evicts
+/// LRU entries until the byte budget and entry cap allow it; a body larger than the whole
+/// budget is not stored.
+pub fn ResponseCache.put(
+    mut c: ResponseCache,
+    key: str,
+    status: u16,
+    content_type: str,
+    body: str,
+    ttl_ms: i64,
+    now_ns: u64,
+) -> bool {
+    let ttl: i64 = if ttl_ms == 0i64 { c.default_ttl_ms.to_i64() } else { ttl_ms }
+    if ttl <= 0i64 { return false }
+    let cost: u64 = entry_cost(key, body)
+    if cost > c.max_bytes { return false }
+    let ttl_ns: u64 = ttl.to_u64().saturating_mul(1_000_000u64)
+    // Replacing an existing key frees its bytes first.
+    if c.entries.lookup_str(key) is .Some(old) {
+        if c.total_bytes >= old.bytes { c.total_bytes = c.total_bytes - old.bytes } else { c.total_bytes = 0u64 }
+        let _ = c.entries.remove(key)
+    }
+    // Expire stale entries opportunistically before evicting live ones.
+    let stale: Vec<str> = Vec.new<str>()
+    for i in 0..c.entries.len() {
+        let k: str = c.entries.keys_view()[i]
+        let e: Entry = c.entries.values_view()[i]
+        if e.expires_ns <= now_ns { stale.push(k.clone()) }
+    }
+    for i in 0..stale.len() {
+        let _ = c.entries.remove(stale[i])
+        c.expired = c.expired + 1u64
+    }
+    if stale.len() > 0u64 { c.total_bytes = recompute_bytes(c) }
+    loop {
+        if c.total_bytes + cost <= c.max_bytes && c.entries.len() < c.max_entries { break }
+        if c.evictions > 1_000_000u64 { break }
+        let freed: u64 = evict_lru(mut c, key.clone())
+        if freed == 0u64 { break }
+    }
+    if c.total_bytes + cost > c.max_bytes || c.entries.len() >= c.max_entries { return false }
+    c.entries.insert_str_view(
+        key,
+        Entry {
+            status,
+            content_type: content_type.clone(),
+            body: body.clone(),
+            bytes: cost,
+            expires_ns: now_ns + ttl_ns,
+            last_used_ns: now_ns,
+        },
+    )
+    c.total_bytes = c.total_bytes + cost
+    c.puts = c.puts + 1u64
+    true
+}
+
+priv fn recompute_bytes(c: ResponseCache) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..c.entries.len() {
+        let e: Entry = c.entries.values_view()[i]
+        total = total + e.bytes
+    }
+    total
+}
+
+/// Drops every entry, returning how many were removed.
+pub fn ResponseCache.clear(mut c: ResponseCache) -> u64 {
+    let n: u64 = c.entries.len()
+    c.entries.clear()
+    c.total_bytes = 0u64
+    c.cleared = c.cleared + n
+    n
+}
+
+pub fn ResponseCache.len(c: ResponseCache) -> u64 {
+    c.entries.len()
+}
+
+pub fn ResponseCache.bytes(c: ResponseCache) -> u64 {
+    c.total_bytes
+}
+
+pub fn ResponseCache.hits(c: ResponseCache) -> u64 {
+    c.hits
+}
+
+pub fn ResponseCache.misses(c: ResponseCache) -> u64 {
+    c.misses
+}
+
+pub fn ResponseCache.evictions(c: ResponseCache) -> u64 {
+    c.evictions
+}
+
+pub fn ResponseCache.expired_count(c: ResponseCache) -> u64 {
+    c.expired
+}
+
+/// Hit ratio in hundredths of a percent (10000 == 100.00%); 0 with no lookups.
+pub fn ResponseCache.hit_ratio_bp(c: ResponseCache) -> u64 {
+    let total: u64 = c.hits + c.misses
+    if total == 0u64 { return 0u64 }
+    c.hits.saturating_mul(10000u64) / total
+}
+
+/// JSON object with the cache counters and configuration.
+pub fn ResponseCache.stats_json(c: ResponseCache) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(200u64)
+    b.push_str("{\"entries\":")
+    b.push_u64(c.entries.len())
+    b.push_str(",\"bytes\":")
+    b.push_u64(c.total_bytes)
+    b.push_str(",\"max_bytes\":")
+    b.push_u64(c.max_bytes)
+    b.push_str(",\"max_entries\":")
+    b.push_u64(c.max_entries)
+    b.push_str(",\"hits\":")
+    b.push_u64(c.hits)
+    b.push_str(",\"misses\":")
+    b.push_u64(c.misses)
+    b.push_str(",\"hit_ratio_bp\":")
+    b.push_u64(c.hit_ratio_bp())
+    b.push_str(",\"puts\":")
+    b.push_u64(c.puts)
+    b.push_str(",\"evictions\":")
+    b.push_u64(c.evictions)
+    b.push_str(",\"expired\":")
+    b.push_u64(c.expired)
+    b.push_str(",\"cleared\":")
+    b.push_u64(c.cleared)
+    b.push_str("}")
+    b.finish()
+}
+
+test "cache: put, get, hit and miss counters" {
+    let c: ResponseCache = ResponseCache.new(1_000_000u64, 100u64, 1000u64)
+    let t: u64 = 10_000_000_000u64
+    assert c.put("k", 200u16, "text/plain", "hi", 1000i64, t)
+    let got: CachedResponse = match c.get("k", t) { .Some(r) => r, .None => CachedResponse { status: 0u16, content_type: "", body: "", age_ns: 0u64 } }
+    assert got.status == 200u16
+    assert got.body == "hi"
+    assert c.get("nope", t) is .None
+    assert c.hits() == 1u64
+    assert c.misses() == 1u64
+    assert c.len() == 1u64
+    assert c.bytes() > 0u64
+}
+
+test "cache: TTL expiry uses the injected clock" {
+    let c: ResponseCache = ResponseCache.new(1_000_000u64, 100u64, 1000u64)
+    let t: u64 = 10_000_000_000u64
+    let _ = c.put("k", 200u16, "text/plain", "body", 500i64, t)
+    assert c.get("k", t + 499_000_000u64) is .Some(_)
+    assert c.get("k", t + 500_000_000u64) is .None
+    assert c.expired_count() == 1u64
+    assert c.len() == 0u64
+    assert c.bytes() == 0u64
+}
+
+test "cache: LRU eviction order under a byte budget" {
+    let c: ResponseCache = ResponseCache.new(400u64, 100u64, 1000u64)
+    let t: u64 = 10_000_000_000u64
+    // Each entry costs 64 + key(2) + body(100) = 166 bytes; three fit (498 <= 400? no: 332).
+    assert c.put("k1", 200u16, "text/plain", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 1000i64, t)
+    assert c.put("k2", 200u16, "text/plain", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 1000i64, t + 1u64)
+    assert c.len() == 2u64
+    assert c.bytes() == 332u64
+    // Touch k1 so k2 becomes least recently used.
+    assert c.get("k1", t + 2u64) is .Some(_)
+    // k3 needs 166 more: total would be 498 > 400, so k2 is evicted.
+    assert c.put("k3", 200u16, "text/plain", "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", 1000i64, t + 3u64)
+    assert c.evictions() == 1u64
+    assert c.len() == 2u64
+    assert c.bytes() == 332u64
+    assert c.get("k2", t + 4u64) is .None
+    assert c.get("k1", t + 4u64) is .Some(_)
+    assert c.get("k3", t + 4u64) is .Some(_)
+}
+
+test "cache: entry cap, oversize bodies and zero TTL are rejected" {
+    let c: ResponseCache = ResponseCache.new(10_000_000u64, 2u64, 1000u64)
+    let t: u64 = 10_000_000_000u64
+    assert c.put("a", 200u16, "text/plain", "1", 1000i64, t)
+    assert c.put("b", 200u16, "text/plain", "2", 1000i64, t)
+    assert c.put("c", 200u16, "text/plain", "3", 1000i64, t)
+    assert c.len() == 2u64
+    assert c.evictions() == 1u64
+    let tiny: ResponseCache = ResponseCache.new(100u64, 10u64, 1000u64)
+    let big: str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    assert !tiny.put("big", 200u16, "text/plain", big, 1000i64, t)
+    assert tiny.len() == 0u64
+    assert !c.put("neg", 200u16, "text/plain", "z", -5i64, t)
+    let noc: ResponseCache = ResponseCache.new(1000u64, 10u64, 0u64)
+    assert !noc.put("zero", 200u16, "text/plain", "z", 0i64, t)
+}
+
+test "cache: clear empties and reports the count" {
+    let c: ResponseCache = ResponseCache.new(1_000_000u64, 100u64, 1000u64)
+    let t: u64 = 10_000_000_000u64
+    let _ = c.put("a", 200u16, "text/plain", "1", 1000i64, t)
+    let _ = c.put("b", 200u16, "text/plain", "2", 1000i64, t)
+    assert c.clear() == 2u64
+    assert c.len() == 0u64
+    assert c.bytes() == 0u64
+    assert std.text.contains(c.stats_json(), "\"cleared\":2")
+}
+
+test "cache: hit ratio and stats JSON" {
+    let c: ResponseCache = ResponseCache.new(1_000_000u64, 100u64, 1000u64)
+    let t: u64 = 10_000_000_000u64
+    let _ = c.put("a", 200u16, "text/plain", "1", 1000i64, t)
+    let _ = c.get("a", t)
+    let _ = c.get("a", t)
+    let _ = c.get("a", t)
+    let _ = c.get("missing", t)
+    assert c.hit_ratio_bp() == 7500u64
+    let json: str = c.stats_json()
+    assert std.text.contains(json, "\"hits\":3")
+    assert std.text.contains(json, "\"misses\":1")
+    assert std.text.contains(json, "\"hit_ratio_bp\":7500")
+}
