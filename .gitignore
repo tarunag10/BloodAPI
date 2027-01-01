@@ -5,3 +5,4 @@ desktop/desktop-app
 bloodapi
 blood_api
 *.o
+.vercel/
