@@ -6,3 +6,5 @@ bloodapi
 blood_api
 *.o
 .vercel/
+__pycache__/
+*.pyc
