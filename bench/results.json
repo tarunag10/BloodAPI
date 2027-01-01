@@ -10,7 +10,7 @@
     "runs": 3,
     "n": 200000,
     "keys": 64,
-    "blood_command": "/home/tarun/work/blood-fleet/work/BloodAPI/bloodapi bench 200000",
+    "blood_command": "BloodAPI/bloodapi bench 200000",
     "python_baseline": "bench/baseline.py \u2014 same pipeline in Python: longest-prefix route match, HS256 JWT verify (stdlib hmac + base64 + json), per-key token bucket, OrderedDict LRU+TTL cache, single-flight/breaker bookkeeping, latency recording; in-process loop, no sockets",
     "note": "Blood percentiles are log-linear histogram bucket upper bounds; Python percentiles are nearest-rank over exact per-request samples."
   },

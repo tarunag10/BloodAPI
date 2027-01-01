@@ -26,7 +26,7 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-NODE = os.environ.get("NODE_BIN", "/home/tarun/.hermes/tools/node-26.15.1-linux-x64/bin/node")
+NODE = os.environ.get("NODE_BIN", "node")
 
 
 def cpu_model():
